@@ -169,7 +169,7 @@ Buildicy uses Supabase Postgres with multi-tenant Row Level Security (RLS).
 
 ### 1-Click Supabase Bootstrap
 To seed all tables, roles, real estate funnels, and accounts into your Supabase project:
-1. Open your [Supabase SQL Editor](https://supabase.com/dashboard/project/rzihskquvwuyylusslws/sql).
+1. Open the SQL Editor in your Development Supabase project dashboard.
 2. Open [`supabase_bootstrap.sql`](supabase_bootstrap.sql) from the repository root.
 3. Paste the contents into the SQL Editor and click **Run**.
 
@@ -195,22 +195,23 @@ npm ci
 ```
 
 ### 2. Environment Configuration
-The `.env` file is already pre-configured with Supabase and OpenAI credentials:
+For local Node.js Development, copy `.env.development.example` to `.env.development` (gitignored) and populate fresh Development-only credentials:
 ```env
-SUPABASE_URL=https://rzihskquvwuyylusslws.supabase.co
-SUPABASE_ANON_KEY=sb_publishable_ADqff1lDodYAv3ht57n_LQ_jXYzAgC-
+APP_ENV=development
 APP_ORIGIN=http://localhost:5173
-DEMO_MODE=true
-
-AI_PROVIDER_CODE=openai-compatible
-AI_API_URL=https://api.openai.com/v1
-AI_API_KEY=sk-proj-...
+DEMO_MODE=false
+SUPABASE_URL=https://<DEV_PROJECT_REF>.supabase.co
+SUPABASE_ANON_KEY=<DEV_SUPABASE_ANON_KEY>
+AI_API_KEY=<DEV_AI_API_KEY>
 ```
+- For local Wrangler emulation (`wrangler dev --env development`), store Development secrets in `.dev.vars.development`. Do not use both `.dev.vars` and `.env` as competing local secret sources.
+- **Note:** `npm start` is not approved for the Development integration workflow until its environment-loading behaviour has been reviewed.
 
 ### 3. Start Development Server
 ```sh
 npm run dev
 ```
+- Requires `.env.development` (`dev:api` uses strict `--env-file=.env.development` and fails if `.env.development` is missing).
 - Frontend UI: `http://localhost:5173`
 - Backend API Worker: `http://localhost:8787` (proxied via Vite at `/api/v1`)
 

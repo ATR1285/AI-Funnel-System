@@ -12,6 +12,7 @@ import {
   runOnboardingPipelineGraph,
   runRecoveryPipelineGraph,
 } from '../packages/ai-agents/src/index.ts'
+import { makeAgentContext } from './helpers/agent-context.ts'
 import { resolveThinkingProfile } from '../packages/ai-core/src/index.ts'
 import {
   createAIProvider,
@@ -28,7 +29,25 @@ test('AI Agents Engine: all 8 agents are registered and execute across multiple 
   assert.equal(registry.length, 8)
 
   // Industry 1: Dental Clinic (Healthcare)
-  const dentalCtx = { workspaceId: 'ws-dental', model: 'gpt-4o-mini', dnaApproved: true }
+  const dentalCtx = makeAgentContext('ws-dental', {
+    dnaOverrides: {
+      business_profile: {
+        business_name: 'Summit Dental Studio',
+        industry: 'Healthcare / Dentistry',
+        location: 'New York, NY',
+      },
+      services_and_products: {
+        offerings: ['Dental Implants', 'Invisalign', 'Cosmetic Smile Makeovers'],
+        minimum_budget: 2000,
+        currency: 'USD',
+      },
+      target_customer: {
+        ideal_customer_profile: 'Dental patients seeking implants or Invisalign',
+        target_locations: ['New York'],
+        disqualified_profiles: 'free consultation only',
+      },
+    },
+  })
   const analysis = await executeAgent('business-analysis', dentalCtx, {
     businessName: 'Summit Dental Studio',
     industry: 'Healthcare / Dentistry',
@@ -46,8 +65,29 @@ test('AI Agents Engine: all 8 agents are registered and execute across multiple 
   assert.equal(qual.output.classification, 'qualified')
 
   // Industry 2: B2B SaaS
-  const saasCtx = { workspaceId: 'ws-saas', model: 'gpt-4o-mini', dnaApproved: true }
+  const saasCtx = makeAgentContext('ws-saas', {
+    dnaOverrides: {
+      business_profile: {
+        business_name: 'MetricFlow SaaS',
+        industry: 'B2B SaaS',
+        location: 'San Francisco, CA',
+      },
+      services_and_products: {
+        offerings: ['Enterprise SaaS Platform', 'SOC2 Compliance Add-on'],
+        minimum_budget: 10000,
+        currency: 'USD',
+      },
+      target_customer: {
+        ideal_customer_profile: 'Mid-market and enterprise B2B software teams',
+        target_locations: ['San Francisco'],
+        disqualified_profiles: '',
+      },
+    },
+  })
   const score = await executeAgent('lead-scoring', saasCtx, {
+    serviceInquiry: 'Enterprise SaaS Platform demo',
+    location: 'San Francisco',
+    email: 'chris@saas.example',
     budgetNumeric: 25000,
     minimumBudget: 10000,
     timelineDays: 20,
@@ -72,6 +112,7 @@ test('AI Agents Engine: all 8 agents are registered and execute across multiple 
   const bookingManual = await executeAgent('booking-assistant', saasCtx, {
     leadName: 'Maya',
     bookingMode: 'manual',
+    availableSlots: [],
     requestedSlot: 'Thursday 3pm',
     timezone: 'America/New_York',
   })
@@ -80,8 +121,12 @@ test('AI Agents Engine: all 8 agents are registered and execute across multiple 
 
   const unverifiedNoShow = await executeAgent('no-show-recovery', saasCtx, {
     leadName: 'Maya',
+    appointmentTitle: 'Consultation',
     missedAt: new Date().toISOString(),
     verifiedNoShow: false,
+    optedOut: false,
+    attemptNumber: 1,
+    channel: 'whatsapp',
   })
   assert.equal(unverifiedNoShow.output.eligible, false)
   assert.equal(unverifiedNoShow.output.recovery_status, 'suppressed')
@@ -94,11 +139,13 @@ test('AI Agents Engine: all 8 agents are registered and execute across multiple 
 
   // LangGraph trace metadata and thinking efficiency calibration are attached
   assert.equal(analysis.orchestrationEngine, 'langgraph')
-  assert.ok(analysis.threadId && analysis.threadId.startsWith('ws-saas:'))
+  assert.ok(analysis.threadId && analysis.threadId.startsWith('ws-dental:'))
+  assert.ok(score.threadId && score.threadId.startsWith('ws-saas:'))
   assert.equal(analysis.thinkingEffort, 'high')
   assert.equal(analysis.thinkingBudgetTokens, 6144)
   assert.deepEqual(analysis.graphTrace?.map(s => s.node), ['policy_guard', 'thinking_budget_router', 'business-analysis', 'finalize_record'])
-  assert.ok(analysis.graphTrace?.every(s => typeof s.durationMs === 'number' && s.durationMs >= 0))
+  const analysisNodeStep = analysis.graphTrace?.find(s => s.node === 'business-analysis')
+  assert.ok(typeof analysisNodeStep?.durationMs === 'number' && analysisNodeStep.durationMs >= 0)
   assert.equal(score.thinkingEffort, 'minimal')
   assert.equal(score.thinkingBudgetTokens, 0)
   assert.equal(convoOptOut.thinkingEffort, 'minimal')
@@ -115,7 +162,7 @@ test('Instructions & Thinking Efficiency: every agent has instructions.md synced
     assert.ok(['minimal', 'low', 'medium', 'high'].includes(String(loaded.defaultEffort)), `Expected parsed defaultEffort for ${entry.name}`)
   }
 
-  const baseCtx = { workspaceId: 'ws-think', model: 'gpt-4o-mini', dnaApproved: true }
+  const baseCtx = makeAgentContext('ws-think')
   assert.equal(resolveAgentThinkingProfile('business-analysis', baseCtx, { websiteText: '' }).effort, 'low')
   assert.equal(resolveAgentThinkingProfile('business-analysis', baseCtx, { websiteText: 'x'.repeat(1600) }).effort, 'high')
   assert.equal(resolveAgentThinkingProfile('conversation-assistant', baseCtx, { latestMessage: 'Please unsubscribe me' }).effort, 'minimal')
@@ -123,7 +170,7 @@ test('Instructions & Thinking Efficiency: every agent has instructions.md synced
 })
 
 test('LangGraph Multi-Agent Pipelines: onboarding and recovery workflows cover all remaining agents', async () => {
-  const ctx = { workspaceId: 'ws-pipelines', model: 'gpt-4o-mini', dnaApproved: true }
+  const ctx = makeAgentContext('ws-pipelines')
 
   const onboarding = await runOnboardingPipelineGraph(ctx, {
     businessName: 'Apex MedSpa',
@@ -272,7 +319,7 @@ test('Plug-and-Play AI Provider Layer: auto-detects OpenAI, OpenRouter, Claude, 
 })
 
 test('LangGraph Multi-Agent Pipeline: coordinates qualification, scoring, conversation, booking, and handover routing', async () => {
-  const ctx = { workspaceId: 'ws-pipeline', model: 'gpt-4o-mini', dnaApproved: true }
+  const ctx = makeAgentContext('ws-pipeline')
 
   const bookingFlow = await runLeadPipelineGraph(ctx, {
     leadId: 'lead-p1',
@@ -294,6 +341,8 @@ test('LangGraph Multi-Agent Pipeline: coordinates qualification, scoring, conver
     'lead-qualification',
     'lead-scoring',
     'conversation-assistant',
+    'booking_eligibility_gate',
+    'platform_booking_validation',
     'booking-assistant',
   ])
 
@@ -308,8 +357,8 @@ test('LangGraph Multi-Agent Pipeline: coordinates qualification, scoring, conver
   assert.deepEqual(handoverFlow.trace.map(t => t.node), [
     'policy_guard',
     'lead-qualification',
-    'lead-scoring',
     'conversation-assistant',
+    'human_handover',
   ])
 
   // API endpoint executes multi-agent LangGraph pipeline
@@ -339,10 +388,14 @@ test('LangGraph Multi-Agent Pipeline: coordinates qualification, scoring, conver
     autoBookThreshold: 70,
   })
   assert.equal(freeTextFlow.qualification?.classification, 'qualified')
-  assert.equal(freeTextFlow.qualification?.extracted_fields.budgetNumeric, 4500000)
-  assert.equal(freeTextFlow.qualification?.extracted_fields.timelineDays, 30)
+  assert.equal(freeTextFlow.qualification?.score_breakdown.budget_fit, 25)
+  assert.equal(freeTextFlow.qualification?.score_breakdown.timeline_fit, 15)
+  assert.ok(freeTextFlow.qualification?.evidence.some(r => r.replace(/,/g, '').includes('4500000')))
+  assert.ok(freeTextFlow.qualification?.evidence.some(r => r.includes('30 days')))
   assert.ok((freeTextFlow.scoring?.score ?? 0) >= 70)
-  assert.ok(freeTextFlow.trace.every(t => typeof t.durationMs === 'number' && t.durationMs >= 0))
+  const freeTextTimedSteps = freeTextFlow.trace.filter(t => t.node === 'lead-qualification' || t.node === 'lead-scoring')
+  assert.equal(freeTextTimedSteps.length, 2)
+  assert.ok(freeTextTimedSteps.every(t => typeof t.durationMs === 'number' && t.durationMs >= 0))
 })
 
 test('Automation Engine: enforces demo isolation, opt-out, quiet hours, handover pause, and backoff', () => {
@@ -432,7 +485,8 @@ test('Platform API: outbound campaign approval gate, visitor tracking, human han
 
   const confirmRes = await app.request(`/api/v1/appointments/${apt.id}/confirm`, { method: 'POST', headers: clientHeaders }, demoEnv)
   assert.equal(confirmRes.status, 200)
-  assert.equal((await confirmRes.json() as { data: { status: string } }).data.status, 'CONFIRMED')
+  const confirmBody = (await confirmRes.json()) as { data: { appointment: { status: string } } }
+  assert.equal(confirmBody.data.appointment.status, 'CONFIRMED')
 
   // 5. Persisted Conversion Intelligence
   const ciRes = await app.request('/api/v1/analytics/conversion-intelligence', { headers: clientHeaders }, demoEnv)

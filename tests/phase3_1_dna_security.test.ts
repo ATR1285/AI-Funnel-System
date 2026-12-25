@@ -96,12 +96,34 @@ test('Phase 3.1 — Tests A, B, C, E: DNA v1 approval, pending v2 keeps v1 activ
   }, demoEnv)
   assert.equal(approveV1.status, 200)
 
+  const leadRes = await app.request('/api/v1/leads', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({
+      name: 'Rohan',
+      email: `rohan-${Date.now()}@example.com`,
+      service: 'Luxury Villas',
+    }),
+  }, demoEnv)
+  assert.equal(leadRes.status, 201)
+  const lead = (await leadRes.json() as { data: { id: string } }).data
+  const messageRes = await app.request(`/api/v1/leads/${lead.id}/conversation/messages`, {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({
+      sender_type: 'lead',
+      content: 'What services do you offer?',
+      review_state: 'approved',
+    }),
+  }, demoEnv)
+  assert.equal(messageRes.status, 201)
+
   // Test A: Execute DNA-dependent agent -> receives v1
   const runV1 = await app.request('/api/v1/ai-agents/conversation-assistant/run', {
     method: 'POST',
     headers: ownerHeaders,
     body: JSON.stringify({
-      leadId: 'lead-a1',
+      leadId: lead.id,
       input: { leadName: 'Rohan', latestMessage: 'What services do you offer?', channel: 'whatsapp' },
     }),
   }, demoEnv)
@@ -124,7 +146,7 @@ test('Phase 3.1 — Tests A, B, C, E: DNA v1 approval, pending v2 keeps v1 activ
     method: 'POST',
     headers: ownerHeaders,
     body: JSON.stringify({
-      leadId: 'lead-a1',
+      leadId: lead.id,
       input: { leadName: 'Rohan', latestMessage: 'What services do you offer?', channel: 'whatsapp' },
     }),
   }, demoEnv)
@@ -145,7 +167,7 @@ test('Phase 3.1 — Tests A, B, C, E: DNA v1 approval, pending v2 keeps v1 activ
     method: 'POST',
     headers: ownerHeaders,
     body: JSON.stringify({
-      leadId: 'lead-a1',
+      leadId: lead.id,
       input: { leadName: 'Rohan', latestMessage: 'What services do you offer?', channel: 'whatsapp' },
     }),
   }, demoEnv)

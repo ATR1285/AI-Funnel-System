@@ -5,8 +5,25 @@ import {
   type ApprovedDnaResolution,
   type DnaLeadEvaluationResult,
 } from '../../../ai-core/src/dna-qualification.ts'
-import { assertAgentPolicy } from '../policies/guardrails.ts'
+import { assertAgentPolicy, sanitizeUntrustedText } from '../policies/guardrails.ts'
 import type { AgentContext } from '../types.ts'
+
+const dnaEvaluationResultSchema = z.object({
+  qualification_status: z.enum(['qualified', 'disqualified', 'needs_more_info', 'needs_human_review']),
+  db_classification: z.enum(['qualified', 'unqualified', 'review']),
+  score: z.number().int().min(0).max(100),
+  score_breakdown: scoreBreakdownSchema,
+  confidence: z.number().min(0).max(1),
+  reasons: z.array(z.string()),
+  missing_information: z.array(z.string()),
+  reasoning_summary: z.string(),
+  dna_version: z.number().int().positive().nullable(),
+  evaluated_at: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  inputTokens: z.number().nonnegative().optional(),
+  outputTokens: z.number().nonnegative().optional(),
+})
 
 export const leadScoringInputSchema = z.object({
   leadId: z.string().optional(),
@@ -28,7 +45,6 @@ export const leadScoringInputSchema = z.object({
   hasOptedIn: z.boolean().default(true),
   buyingSignals: z.array(z.string()).default([]),
   objections: z.array(z.string()).default([]),
-  dnaEvaluation: z.custom<DnaLeadEvaluationResult>().optional(),
 })
 
 export const leadScoringOutputSchema = z.object({
@@ -51,13 +67,20 @@ export type LeadScoringOutput = z.infer<typeof leadScoringOutputSchema>
 
 export async function runLeadScoringAgent(
   ctx: AgentContext,
-  rawInput: LeadScoringInput
+  rawInput: LeadScoringInput,
+  trustedEvaluation?: DnaLeadEvaluationResult
 ): Promise<{ output: LeadScoringOutput; validationStatus: 'validated' | 'fallback'; inputTokens: number; outputTokens: number }> {
   assertAgentPolicy('lead-scoring', ctx)
   const input = leadScoringInputSchema.parse(rawInput)
+  const safeAnswers = Object.fromEntries(
+    Object.entries(input.answers).map(([key, value]) => [
+      sanitizeUntrustedText(key, 100),
+      typeof value === 'string' ? sanitizeUntrustedText(value, 2000) : value,
+    ])
+  )
 
   const evaluation: DnaLeadEvaluationResult =
-    input.dnaEvaluation ??
+    (trustedEvaluation ? dnaEvaluationResultSchema.parse(trustedEvaluation) : undefined) ??
     (await evaluateLeadWithBusinessDna({
       dnaResolution: {
         ok: true,
@@ -67,17 +90,17 @@ export async function runLeadScoringAgent(
       } satisfies ApprovedDnaResolution,
       lead: {
         leadId: input.leadId || 'scoring-lead',
-        name: input.leadName,
+        name: sanitizeUntrustedText(input.leadName, 160),
         email: input.email,
         phone: input.phone,
-        serviceInquiry: input.serviceInquiry,
-        budgetText: input.budgetText,
+        serviceInquiry: sanitizeUntrustedText(input.serviceInquiry, 2000),
+        budgetText: input.budgetText ? sanitizeUntrustedText(input.budgetText, 200) : undefined,
         budgetNumeric: input.budgetNumeric,
-        location: input.location,
-        timelineText: input.timelineText,
+        location: input.location ? sanitizeUntrustedText(input.location, 200) : undefined,
+        timelineText: input.timelineText ? sanitizeUntrustedText(input.timelineText, 200) : undefined,
         timelineDays: input.timelineDays,
-        financingStatus: input.financingStatus,
-        answers: input.answers,
+        financingStatus: input.financingStatus ? sanitizeUntrustedText(input.financingStatus, 100) : undefined,
+        answers: safeAnswers,
       },
       knowledgeSnippets: ctx.knowledgeSnippets,
       provider: ctx.provider,
@@ -102,8 +125,21 @@ export async function runLeadScoringAgent(
           ? 'Route to human review per Business DNA policy'
           : 'Do not route to sales; polite redirect if applicable'
 
-  const positive_signals = evaluation.qualification_status === 'disqualified' ? [] : evaluation.reasons
-  const risk_signals = evaluation.qualification_status === 'disqualified' ? evaluation.reasons : [...input.objections]
+  const positive_signals = evaluation.qualification_status === 'disqualified'
+    ? []
+    : [...new Set([
+        ...evaluation.reasons,
+        ...input.buyingSignals,
+        ...(input.messagesExchanged >= 3 ? ['Multiple messages exchanged'] : []),
+        ...(input.sourceQualityScore >= 8 ? ['High-quality lead source'] : []),
+      ])]
+  const risk_signals = [...new Set([
+    ...(evaluation.qualification_status === 'disqualified' ? evaluation.reasons : []),
+    ...input.objections,
+    ...(!input.hasOptedIn ? ['No recorded opt-in'] : []),
+    ...(input.hoursSinceLastActivity >= 168 ? ['No activity for at least seven days'] : []),
+    ...(input.sourceQualityScore <= 2 ? ['Low-quality lead source'] : []),
+  ])]
 
   return {
     output: {
@@ -121,7 +157,7 @@ export async function runLeadScoringAgent(
       model_version: evaluation.model,
     },
     validationStatus: evaluation.provider === 'dna-rule-engine' || evaluation.provider === 'dna-guardrail' ? 'fallback' : 'validated',
-    inputTokens: 0,
-    outputTokens: 0,
+    inputTokens: evaluation.inputTokens ?? 0,
+    outputTokens: evaluation.outputTokens ?? 0,
   }
 }

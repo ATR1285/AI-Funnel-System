@@ -3,14 +3,18 @@ import { generateValidated } from '../../../ai-core/src/index.ts'
 import { getAgentSystemPrompt } from '../prompts/registry.ts'
 import { resolveAgentThinkingProfile } from '../policies/thinking.ts'
 import { sanitizeUntrustedText } from '../policies/guardrails.ts'
+import { classifyOptOutIntent } from '../../../automations/src/index.ts'
 import type { AgentContext } from '../types.ts'
 
 export const conversationAssistantInputSchema = z.object({
-  leadName: z.string(),
+  leadName: z.string().trim().min(1).max(120),
   channel: z.enum(['web_form', 'web_chat', 'whatsapp', 'instagram', 'messenger', 'email']).default('whatsapp'),
   direction: z.enum(['inbound', 'outbound']).default('inbound'),
-  latestMessage: z.string().min(1),
-  history: z.array(z.object({ sender_type: z.string(), content: z.string() })).default([]),
+  latestMessage: z.string().trim().min(1).max(2000),
+  history: z.array(z.object({
+    sender_type: z.string().trim().min(1).max(32),
+    content: z.string().max(2000),
+  })).max(20).default([]),
   optedOut: z.boolean().default(false),
 })
 
@@ -37,13 +41,20 @@ export async function runConversationAssistantAgent(
   const input = conversationAssistantInputSchema.parse(rawInput)
   const msg = sanitizeUntrustedText(input.latestMessage, 2000)
   const lower = msg.toLowerCase()
+  const sanitizedHistory = input.history.slice(-20).map(message => ({
+    sender_type: message.sender_type,
+    content: sanitizeUntrustedText(message.content, 2000),
+  }))
 
-  // Hard deterministic opt-out & human-request detection before any LLM call
-  const optOutDetected = input.optedOut || /\b(stop|unsubscribe|opt out|do not contact|remove me)\b/i.test(lower)
+  // The shared classifier is the sole source for message-based opt-out intent.
+  // Ambiguous classifications remain distinct from confirmed opt-outs.
+  const optOutClassification = classifyOptOutIntent(msg)
+  const optOutDetected = input.optedOut ||
+    (optOutClassification.detected && optOutClassification.confidence === 'high')
   if (optOutDetected) {
     return {
       output: {
-        reply_text: 'Understood — we have removed you from follow-up messages. Reach out anytime if you need assistance.',
+        reply_text: 'Understood. We’ll respect your communication preferences.',
         intent: 'opt_out',
         extracted_fields: {},
         objections_detected: [],
@@ -59,7 +70,9 @@ export async function runConversationAssistantAgent(
     }
   }
 
-  const humanRequested = /\b(human|agent|representative|person|speak to someone|call me)\b/i.test(lower)
+  const humanRequested =
+    /\b(?:speak|talk|connect|transfer)\s+(?:to|with)\s+(?:a\s+)?(?:human|person|representative|agent|team member)\b/i.test(lower) ||
+    /\b(?:human|person|representative|agent)\s+(?:please|now)\b/i.test(lower)
   if (humanRequested) {
     return {
       output: {
@@ -86,17 +99,40 @@ export async function runConversationAssistantAgent(
         model: ctx.model,
         systemPrompt: [
           getAgentSystemPrompt('conversation-assistant'),
+          'Do not claim that an opt-out or preference change has been saved. The platform handles that separately.',
           ctx.businessDna ? `Approved Business DNA: ${JSON.stringify(ctx.businessDna)}` : '',
           ctx.knowledgeSnippets?.length ? `Approved Knowledge: ${JSON.stringify(ctx.knowledgeSnippets.slice(0, 5))}` : '',
         ].filter(Boolean).join('\n\n'),
-        input: { ...input, latestMessage: msg },
+        input: { ...input, latestMessage: msg, history: sanitizedHistory },
         outputSchema: conversationAssistantOutputSchema,
         timeoutMs: 25000,
         maxRetries: 1,
         thinking: ctx.thinkingProfile ?? resolveAgentThinkingProfile('conversation-assistant', ctx, input),
       })
+      const safeIntent = res.output.intent === 'opt_out' || res.output.intent === 'human_request'
+        ? 'general'
+        : res.output.intent
+      const replyLower = res.output.reply_text.toLowerCase()
+      const claimsPreferenceWasSaved = [
+        'removed you from follow-up',
+        'removed from follow-up',
+        'unsubscribed you',
+        'you have been unsubscribed',
+        'you have been opted out',
+        'added you to the suppression list',
+      ].some(phrase => replyLower.includes(phrase))
+      const modelClaimedOptOut = res.output.intent === 'opt_out' || res.output.opt_out_detected
       return {
-        output: res.output,
+        output: {
+          ...res.output,
+          reply_text: modelClaimedOptOut || claimsPreferenceWasSaved
+            ? 'I hear you. Your message has been noted.'
+            : res.output.reply_text,
+          intent: safeIntent,
+          opt_out_detected: false,
+          requires_human: false,
+          handover_reason: undefined,
+        },
         validationStatus: 'validated',
         inputTokens: res.inputTokens ?? 0,
         outputTokens: res.outputTokens ?? 0,

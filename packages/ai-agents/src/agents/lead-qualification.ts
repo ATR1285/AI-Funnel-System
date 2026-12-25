@@ -8,19 +8,38 @@ import {
 import { assertAgentPolicy, sanitizeUntrustedText } from '../policies/guardrails.ts'
 import type { AgentContext } from '../types.ts'
 
+const qualificationAnswerValueSchema = z.union([
+  z.string().max(2000),
+  z.number().finite(),
+  z.boolean(),
+  z.null(),
+])
+
+const qualificationAnswersSchema = z.record(
+  z.string().min(1).max(100),
+  qualificationAnswerValueSchema,
+).superRefine((answers, ctx) => {
+  if (Object.keys(answers).length > 50) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'A maximum of 50 qualification answers is allowed.',
+    })
+  }
+})
+
 export const leadQualificationInputSchema = z.object({
-  leadId: z.string().optional(),
-  leadName: z.string(),
-  email: z.string().optional(),
-  phone: z.string().optional(),
-  serviceInquiry: z.string().default(''),
-  budgetText: z.string().optional(),
-  budgetNumeric: z.number().optional(),
-  location: z.string().optional(),
-  timelineText: z.string().optional(),
-  timelineDays: z.number().optional(),
-  financingStatus: z.string().optional(),
-  answers: z.record(z.string(), z.unknown()).default({}),
+  leadId: z.string().trim().min(1).max(128).optional(),
+  leadName: z.string().trim().min(1).max(160),
+  email: z.string().trim().max(320).optional(),
+  phone: z.string().trim().max(40).optional(),
+  serviceInquiry: z.string().max(4000).default(''),
+  budgetText: z.string().max(200).optional(),
+  budgetNumeric: z.number().finite().min(0).max(1_000_000_000_000).optional(),
+  location: z.string().max(200).optional(),
+  timelineText: z.string().max(200).optional(),
+  timelineDays: z.number().finite().min(0).max(36_500).optional(),
+  financingStatus: z.string().max(100).optional(),
+  answers: qualificationAnswersSchema.default({}),
   rules: z.object({
     minimum_budget: z.number().optional(),
     required_fields: z.array(z.string()).default([]),
@@ -44,7 +63,11 @@ export const leadQualificationOutputSchema = z.object({
   requires_human: z.boolean(),
 })
 
-export type LeadQualificationInput = z.input<typeof leadQualificationInputSchema>
+// Keep the public caller type broad for persisted/legacy pipeline payloads;
+// the runtime schema below is the authority and rejects non-scalar answers.
+export type LeadQualificationInput = Omit<z.input<typeof leadQualificationInputSchema>, 'answers'> & {
+  answers?: Record<string, unknown>
+}
 export type LeadQualificationOutput = z.infer<typeof leadQualificationOutputSchema>
 
 export async function runLeadQualificationAgent(
@@ -60,6 +83,12 @@ export async function runLeadQualificationAgent(
   assertAgentPolicy('lead-qualification', ctx)
   const input = leadQualificationInputSchema.parse(rawInput)
   const inquiry = sanitizeUntrustedText(input.serviceInquiry, 2000)
+  const safeAnswers = Object.fromEntries(
+    Object.entries(input.answers).map(([key, value]) => [
+      sanitizeUntrustedText(key, 100),
+      typeof value === 'string' ? sanitizeUntrustedText(value, 2000) : value,
+    ])
+  )
 
   const dnaResolution: ApprovedDnaResolution = {
     ok: true,
@@ -72,17 +101,17 @@ export async function runLeadQualificationAgent(
     dnaResolution,
     lead: {
       leadId: input.leadId || 'pipeline-lead',
-      name: input.leadName,
-      email: input.email,
-      phone: input.phone,
+      name: sanitizeUntrustedText(input.leadName, 160),
+      email: input.email ? sanitizeUntrustedText(input.email, 320) : undefined,
+      phone: input.phone ? sanitizeUntrustedText(input.phone, 40) : undefined,
       serviceInquiry: inquiry,
-      budgetText: input.budgetText,
+      budgetText: input.budgetText ? sanitizeUntrustedText(input.budgetText, 200) : undefined,
       budgetNumeric: input.budgetNumeric,
-      location: input.location,
-      timelineText: input.timelineText,
+      location: input.location ? sanitizeUntrustedText(input.location, 200) : undefined,
+      timelineText: input.timelineText ? sanitizeUntrustedText(input.timelineText, 200) : undefined,
       timelineDays: input.timelineDays,
-      financingStatus: input.financingStatus,
-      answers: input.answers,
+      financingStatus: input.financingStatus ? sanitizeUntrustedText(input.financingStatus, 100) : undefined,
+      answers: safeAnswers,
     },
     knowledgeSnippets: ctx.knowledgeSnippets,
     provider: ctx.provider,
@@ -103,7 +132,7 @@ export async function runLeadQualificationAgent(
     reasoning_summary: evaluation.reasoning_summary,
     confidence: evaluation.confidence,
     extracted_fields: {
-      ...input.answers,
+      ...safeAnswers,
       ...(input.budgetNumeric !== undefined ? { budgetNumeric: input.budgetNumeric } : {}),
       ...(input.timelineDays !== undefined ? { timelineDays: input.timelineDays } : {}),
     },
@@ -116,7 +145,12 @@ export async function runLeadQualificationAgent(
   return {
     output,
     evaluation,
-    validationStatus: evaluation.provider === 'dna-rule-engine' || evaluation.provider === 'dna-guardrail' ? 'fallback' : 'validated',
+    // A deterministic result is still validated. Only report fallback when an
+    // available AI provider was attempted but the evaluator fell back to rules.
+    validationStatus: ctx.provider &&
+      (evaluation.provider === 'dna-rule-engine' || evaluation.provider === 'dna-guardrail')
+      ? 'fallback'
+      : 'validated',
     inputTokens: evaluation.inputTokens ?? 0,
     outputTokens: evaluation.outputTokens ?? 0,
   }

@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { generateValidated } from '../../../ai-core/src/index.ts'
 import { getAgentSystemPrompt } from '../prompts/registry.ts'
 import { resolveAgentThinkingProfile } from '../policies/thinking.ts'
+import { assertAgentPolicy, sanitizeUntrustedText } from '../policies/guardrails.ts'
 import type { AgentContext } from '../types.ts'
 
 export const funnelStrategyInputSchema = z.object({
@@ -29,19 +30,25 @@ export async function runFunnelStrategyAgent(
   ctx: AgentContext,
   rawInput: FunnelStrategyInput
 ): Promise<{ output: FunnelStrategyOutput; validationStatus: 'validated' | 'fallback'; inputTokens: number; outputTokens: number }> {
+  assertAgentPolicy('funnel-strategy', ctx)
   const input = funnelStrategyInputSchema.parse(rawInput)
+  const safeInput = {
+    ...input,
+    objective: sanitizeUntrustedText(input.objective, 2000),
+    industry: sanitizeUntrustedText(input.industry, 200),
+  }
   const businessName = ctx.businessDna?.business_profile.business_name ?? 'Your Business'
 
-  if (ctx.provider) {
+  if (ctx.provider && ctx.dnaApproved) {
     try {
       const res = await generateValidated(ctx.provider, {
         model: ctx.model,
         systemPrompt: getAgentSystemPrompt('funnel-strategy'),
-        input: { ...input, businessName, dna: ctx.businessDna ?? null },
+        input: { ...safeInput, businessName, dna: ctx.businessDna ?? null },
         outputSchema: funnelStrategyOutputSchema,
         timeoutMs: 25000,
         maxRetries: 1,
-        thinking: ctx.thinkingProfile ?? resolveAgentThinkingProfile('funnel-strategy', ctx, input),
+        thinking: ctx.thinkingProfile ?? resolveAgentThinkingProfile('funnel-strategy', ctx, safeInput),
       })
       return {
         output: { ...res.output, requires_client_approval: input.direction === 'outbound' ? true : res.output.requires_client_approval },
@@ -60,7 +67,7 @@ export async function runFunnelStrategyAgent(
       headline: input.direction === 'outbound'
         ? `Reconnect with ${businessName}`
         : `Get Qualified & Book with ${businessName}`,
-      description: `AI-guided ${input.direction} funnel for ${input.objective}.`,
+      description: `AI-guided ${safeInput.direction} funnel for ${safeInput.objective}.`,
       qualification_questions: [
         'Which service or package are you most interested in?',
         'What is your preferred timeline?',

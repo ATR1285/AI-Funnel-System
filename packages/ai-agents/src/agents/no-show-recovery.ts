@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { generateValidated } from '../../../ai-core/src/index.ts'
 import { getAgentSystemPrompt } from '../prompts/registry.ts'
 import { resolveAgentThinkingProfile } from '../policies/thinking.ts'
+import { assertAgentPolicy, sanitizeUntrustedText } from '../policies/guardrails.ts'
 import type { AgentContext } from '../types.ts'
 
 export const noShowRecoveryInputSchema = z.object({
@@ -31,16 +32,22 @@ export async function runNoShowRecoveryAgent(
   ctx: AgentContext,
   rawInput: NoShowRecoveryInput
 ): Promise<{ output: NoShowRecoveryOutput; validationStatus: 'validated' | 'fallback'; inputTokens: number; outputTokens: number }> {
+  assertAgentPolicy('no-show-recovery', ctx)
   const input = noShowRecoveryInputSchema.parse(rawInput)
+  const safeInput = {
+    ...input,
+    leadName: sanitizeUntrustedText(input.leadName, 160),
+    appointmentTitle: sanitizeUntrustedText(input.appointmentTitle, 200),
+  }
   const businessName = ctx.businessDna?.business_profile.business_name ?? 'our team'
 
-  if (!input.verifiedNoShow) {
+  if (!safeInput.verifiedNoShow) {
     return {
       output: {
         eligible: false,
         suppression_reason: 'unverified_no_show',
         recovery_status: 'suppressed',
-        recommended_channel: input.channel,
+        recommended_channel: safeInput.channel,
         message_body: '',
         offer_reschedule: false,
         confidence: 1,
@@ -51,13 +58,13 @@ export async function runNoShowRecoveryAgent(
     }
   }
 
-  if (input.optedOut) {
+  if (safeInput.optedOut) {
     return {
       output: {
         eligible: false,
         suppression_reason: 'opted_out',
         recovery_status: 'suppressed',
-        recommended_channel: input.channel,
+        recommended_channel: safeInput.channel,
         message_body: '',
         offer_reschedule: false,
         confidence: 1,
@@ -68,13 +75,13 @@ export async function runNoShowRecoveryAgent(
     }
   }
 
-  if (input.attemptNumber > 3) {
+  if (safeInput.attemptNumber > 3) {
     return {
       output: {
         eligible: false,
         suppression_reason: 'max_recovery_attempts_reached',
         recovery_status: 'unsuccessful',
-        recommended_channel: input.channel,
+        recommended_channel: safeInput.channel,
         message_body: '',
         offer_reschedule: false,
         confidence: 0.95,
@@ -85,25 +92,26 @@ export async function runNoShowRecoveryAgent(
     }
   }
 
+  let providerFailed = false
   if (ctx.provider && ctx.dnaApproved) {
     try {
       const res = await generateValidated(ctx.provider, {
         model: ctx.model,
         systemPrompt: getAgentSystemPrompt('no-show-recovery'),
-        input: { ...input, businessName, dna: ctx.businessDna ?? null },
+        input: { ...safeInput, businessName, dna: ctx.businessDna ?? null },
         outputSchema: noShowRecoveryOutputSchema,
         timeoutMs: 20000,
         maxRetries: 1,
         thinking: ctx.thinkingProfile ?? resolveAgentThinkingProfile('no-show-recovery', ctx, input),
       })
       return {
-        output: { ...res.output, eligible: true, recovery_status: 'scheduled', recommended_channel: input.channel },
+        output: res.output,
         validationStatus: 'validated',
         inputTokens: res.inputTokens ?? 0,
         outputTokens: res.outputTokens ?? 0,
       }
     } catch {
-      // Deterministic fallback
+      providerFailed = true
     }
   }
 
@@ -111,12 +119,12 @@ export async function runNoShowRecoveryAgent(
     output: {
       eligible: true,
       recovery_status: 'scheduled',
-      recommended_channel: input.channel,
-      message_body: `Hi ${input.leadName}, we missed connecting with you for your ${input.appointmentTitle} with ${businessName}. No problem at all if something came up — would you like to pick a new time that works better?`,
+      recommended_channel: safeInput.channel,
+      message_body: `Hi ${safeInput.leadName}, we missed connecting with you for your ${safeInput.appointmentTitle} with ${businessName}. No problem at all if something came up — would you like to pick a new time that works better?`,
       offer_reschedule: true,
       confidence: 0.89,
     },
-    validationStatus: 'validated',
+    validationStatus: providerFailed ? 'fallback' : 'validated',
     inputTokens: 0,
     outputTokens: 0,
   }

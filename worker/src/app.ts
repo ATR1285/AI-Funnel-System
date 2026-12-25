@@ -30,9 +30,9 @@ import {
   parseTimelineDays,
   type ApprovedDnaResolution,
 } from '../../packages/ai-core/src/dna-qualification.ts'
-import { configured, isDemoMode, supabaseAuth, supabaseRequest, supabaseServiceRequest, supabaseStorageRequest, SupabaseHttpError, workspaceActor, type SupabaseEnv } from './supabase.ts'
+import { configured, isDemoMode, resolveRuntimeEnv, supabaseAuth, supabaseRequest, supabaseServiceRequest, supabaseStorageRequest, SupabaseHttpError, workspaceActor, type SupabaseEnv } from './supabase.ts'
 import { type AIProviderEnv } from '../../packages/ai-core/src/index.ts'
-import { executeAgent } from '../../packages/ai-agents/src/index.ts'
+import { executeAgent, runLeadPipelineGraph } from '../../packages/ai-agents/src/index.ts'
 import { createAIProvider, hasConfiguredAIProvider, maybeCreateAIProvider, resolveAIProviderCredentials } from './ai-provider.ts'
 import { scrapeWebsiteContent, type ScraperEnv } from './website-scraper.ts'
 import {
@@ -54,8 +54,12 @@ import {
   type WorkspaceBookingConfig,
 } from './booking.ts'
 import { createBookingRoutes } from './booking-routes.ts'
-import { sendMetaWhatsAppMessage, syncLeadToAllConfiguredCRMs, type IntegrationsEnv } from './integrations.ts'
-import { createPlatformRoutes } from './platform-routes.ts'
+import { syncLeadToAllConfiguredCRMs, type IntegrationsEnv } from './integrations.ts'
+import { createPlatformRoutes, memorySuppressions } from './platform-routes.ts'
+import { memoryEmailSuppressions } from './email-channel.ts'
+import { canProceedToFollowUp, classifyOptOutIntent } from '../../packages/automations/src/index.ts'
+import { persistOptOut } from './opt-out-persistence.ts'
+import { claimInboundWebhookEvent, transitionInboundWebhookEvent, type InboundWebhookEventClaim } from './inbound-webhook-events.ts'
 import { resolveApprovedBusinessDnaSnapshot } from './dna-snapshot.ts'
 import { persistQualificationEvaluation, type MemoryQualificationRecord } from './qualification-store.ts'
 import { getRequestId, logEvent, requestCorrelationMiddleware } from './logger.ts'
@@ -1078,7 +1082,7 @@ const memoryChangeRequests: ChangeRequest[] = [
     created_at: new Date(Date.now() - 3600000 * 24).toISOString()
   }
 ]
-const localEnv = (env?: Env): RuntimeEnv => ({ ...(env ?? {}), ...(typeof process !== 'undefined' ? process.env as RuntimeEnv : {}) })
+export const localEnv = (env?: Env): RuntimeEnv => resolveRuntimeEnv<RuntimeEnv>(env)
 
 app.use('*', requestCorrelationMiddleware())
 
@@ -1303,15 +1307,35 @@ app.post('/webhooks/whatsapp', async (c) => {
     return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Missing sender phone or message body.' } }, 422)
   }
   const profileName = changes?.contacts?.[0]?.profile?.name ?? 'WhatsApp Prospect'
+  const providerMessageId = typeof msgObj?.id === 'string' && msgObj.id.trim() ? msgObj.id.trim() : undefined
+  const optOutClass = classifyOptOutIntent(textBody)
 
   if (!configured(env)) {
-    let lead = memoryLeads.find(l => l.email.includes(fromPhone) || l.name === profileName)
+    const demoClaim = providerMessageId
+      ? await claimInboundWebhookEvent(env, {
+          workspaceId: demoWorkspace,
+          provider: 'whatsapp',
+          providerEventId: providerMessageId,
+        })
+      : null
+    if (demoClaim?.claimStatus === 'completed') {
+      return c.json({ status: 'duplicate_ignored', provider_message_id: providerMessageId })
+    }
+    if (demoClaim?.claimStatus === 'in_progress') {
+      return c.json({ status: 'in_progress', provider_message_id: providerMessageId }, 409)
+    }
+    if (demoClaim?.claimStatus === 'failed_permanent') {
+      return c.json({ status: 'failed_permanent', provider_message_id: providerMessageId })
+    }
+
+    let lead = memoryLeads.find(l => l.workspace_id === demoWorkspace && (l.email.includes(fromPhone) || l.name === profileName))
     if (!lead) {
       lead = {
         id: `lead-wa-${Date.now()}`,
         workspace_id: demoWorkspace,
         name: profileName,
         email: `${fromPhone}@whatsapp.user`,
+        phone: fromPhone,
         company: 'Inbound WhatsApp Buyer',
         service: textBody,
         status: 'new',
@@ -1322,7 +1346,7 @@ app.post('/webhooks/whatsapp', async (c) => {
       memoryLeads.unshift(lead)
     }
 
-    let conv = memoryConversations.find(cv => cv.lead_id === lead!.id)
+    let conv = memoryConversations.find(cv => cv.lead_id === lead!.id && cv.workspace_id === demoWorkspace)
     if (!conv) {
       conv = {
         id: `conv-wa-${Date.now()}`,
@@ -1348,43 +1372,170 @@ app.post('/webhooks/whatsapp', async (c) => {
     memoryMessages.push(incomingMsg)
     conv.updated_at = new Date().toISOString()
 
+    if (optOutClass.detected && optOutClass.confidence === 'high' && optOutClass.scope !== 'none') {
+      const optOutRes = await persistOptOut(env, {
+        workspaceId: demoWorkspace,
+        leadId: lead.id,
+        scope: optOutClass.scope,
+        source: 'whatsapp_webhook',
+        providerMessageId,
+        reason: optOutClass.reason,
+        phone: fromPhone,
+        email: lead.email,
+        demoStores: {
+          memoryLeads,
+          memorySuppressions,
+          memoryEmailSuppressions,
+          memoryScheduledActions,
+        },
+      })
+      if (!optOutRes.success) {
+        if (demoClaim) {
+          await transitionInboundWebhookEvent(env, demoClaim, 'failed_retryable', {
+            errorCode: optOutRes.errorCode ?? 'OPT_OUT_PERSISTENCE_FAILED',
+          })
+        }
+        return c.json({
+          error: {
+            code: optOutRes.errorCode ?? 'OPT_OUT_PERSISTENCE_FAILED',
+            message: 'Opt-out persistence failed; downstream processing halted.',
+            failed_step: optOutRes.failedStep,
+            retryable: optOutRes.retryable,
+          },
+        }, 503)
+      }
+      if (demoClaim) {
+        await transitionInboundWebhookEvent(env, demoClaim, 'completed')
+      }
+      return c.json({
+        status: 'opt_out_recorded',
+        scope: optOutClass.scope,
+        message_id: incomingMsg.id,
+        lead_id: lead.id,
+        conversation_id: conv.id,
+      })
+    }
+
+    if (optOutClass.detected && optOutClass.confidence === 'ambiguous') {
+      conv.status = 'waiting_human'
+      if (demoClaim) {
+        await transitionInboundWebhookEvent(env, demoClaim, 'completed')
+      }
+      return c.json({
+        status: 'opt_out_review_required',
+        reason: optOutClass.reason,
+        message_id: incomingMsg.id,
+        lead_id: lead.id,
+        conversation_id: conv.id,
+      })
+    }
+
     await autoQualifyLeadRecord(env, demoWorkspace, {
       leadId: lead.id,
       name: lead.name,
       email: lead.email,
       phone: fromPhone,
       serviceInquiry: textBody,
-    }, undefined, msgObj?.id ? `wa-qual:${msgObj.id}` : undefined)
+    }, undefined, providerMessageId ? `wa-qual:${providerMessageId}` : undefined)
 
+    if (demoClaim) {
+      await transitionInboundWebhookEvent(env, demoClaim, 'completed')
+    }
     return c.json({ status: 'received', message_id: incomingMsg.id, lead_id: lead.id })
   }
 
   // Real Production Supabase Database Persistence
+  let liveClaim: InboundWebhookEventClaim | null = null
+  let claimFinalized = false
   try {
-    const phoneNumberId = changes?.metadata?.phone_number_id as string | undefined
-    let targetWorkspaceId: string | undefined = c.req.header('X-Workspace-Id')
-    if (!targetWorkspaceId && phoneNumberId) {
+    const phoneNumberId = typeof changes?.metadata?.phone_number_id === 'string'
+      ? changes.metadata.phone_number_id.trim()
+      : ''
+    const headerWorkspaceId = c.req.header('X-Workspace-Id')?.trim() || undefined
+    let targetWorkspaceId: string | undefined
+
+    if (phoneNumberId) {
       const connRows = await supabaseServiceRequest<Array<{ workspace_id: string }>>(
         env,
-        `/rest/v1/integration_connections?select=workspace_id&provider=eq.whatsapp&config->>phone_number_id=eq.${encodeURIComponent(phoneNumberId)}&limit=1`
+        `/rest/v1/integration_connections?select=workspace_id&provider=eq.whatsapp&config->>phone_number_id=eq.${encodeURIComponent(phoneNumberId)}&limit=2`
       )
-      targetWorkspaceId = connRows[0]?.workspace_id
+      if (connRows.length === 1 && connRows[0]?.workspace_id) {
+        const mappedWorkspaceId = String(connRows[0].workspace_id)
+        if (headerWorkspaceId && headerWorkspaceId !== mappedWorkspaceId) {
+          logEvent('warn', 'whatsapp_workspace_mismatch', {
+            requestId: getRequestId(c),
+            phoneNumberId,
+          })
+          return c.json(
+            {
+              error: {
+                code: 'WORKSPACE_MISMATCH',
+                message: 'WhatsApp phone number ID does not belong to the requested workspace.',
+                requestId: getRequestId(c),
+              },
+            },
+            403
+          )
+        }
+        targetWorkspaceId = mappedWorkspaceId
+      } else if (connRows.length > 1) {
+        logEvent('warn', 'whatsapp_phone_number_ambiguous', {
+          requestId: getRequestId(c),
+          phoneNumberId,
+        })
+        return c.json(
+          {
+            error: {
+              code: 'WORKSPACE_UNRESOLVED',
+              message: 'WhatsApp phone number ID matched multiple workspaces.',
+              requestId: getRequestId(c),
+            },
+          },
+          422
+        )
+      }
     }
+
     if (!targetWorkspaceId) {
-      const wsRows = await supabaseServiceRequest<Array<{ id: string }>>(
-        env,
-        '/rest/v1/workspaces?select=id&is_demo=eq.false&status=eq.active&order=created_at.asc&limit=1'
+      logEvent('warn', 'whatsapp_workspace_unresolved', {
+        requestId: getRequestId(c),
+        hasPhoneNumberId: Boolean(phoneNumberId),
+      })
+      return c.json(
+        {
+          error: {
+            code: 'WORKSPACE_UNRESOLVED',
+            message: 'No active production workspace matched this WhatsApp phone number ID.',
+            requestId: getRequestId(c),
+          },
+        },
+        422
       )
-      targetWorkspaceId = wsRows[0]?.id
     }
-    if (!targetWorkspaceId) {
-      return c.json({ error: { code: 'WORKSPACE_UNRESOLVED', message: 'No active production workspace matched this WhatsApp phone number ID.', requestId: getRequestId(c) } }, 422)
+
+    liveClaim = providerMessageId
+      ? await claimInboundWebhookEvent(env, {
+          workspaceId: targetWorkspaceId,
+          provider: 'whatsapp',
+          providerEventId: providerMessageId,
+        })
+      : null
+    if (liveClaim?.claimStatus === 'completed') {
+      return c.json({ status: 'duplicate_ignored', provider_message_id: providerMessageId })
+    }
+    if (liveClaim?.claimStatus === 'in_progress') {
+      return c.json({ status: 'in_progress', provider_message_id: providerMessageId }, 409)
+    }
+    if (liveClaim?.claimStatus === 'failed_permanent') {
+      return c.json({ status: 'failed_permanent', provider_message_id: providerMessageId })
     }
 
     const phoneClean = fromPhone.replace(/\D/g, '')
     const existingRows = await supabaseServiceRequest<Array<{ id: string }>>(env, `/rest/v1/leads?select=id&workspace_id=eq.${targetWorkspaceId}&phone=eq.${phoneClean}&limit=1`)
     let leadId: string | undefined = existingRows?.[0]?.id
+    let isNewLead = false
     if (!leadId) {
+      isNewLead = true
       const newLead = await supabaseServiceRequest<Array<{ id: string }>>(env, '/rest/v1/leads', {
         method: 'POST',
         headers: { Prefer: 'return=representation' },
@@ -1401,15 +1552,6 @@ app.post('/webhooks/whatsapp', async (c) => {
         })
       })
       leadId = newLead?.[0]?.id
-      if (leadId) {
-        await autoQualifyLeadRecord(env, targetWorkspaceId, {
-          leadId,
-          name: profileName,
-          email: `${phoneClean}@inbound.whatsapp`,
-          phone: phoneClean,
-          serviceInquiry: textBody,
-        }, undefined, msgObj?.id ? `wa-qual:${msgObj.id}` : `wa-qual:${leadId}`)
-      }
     }
 
     if (leadId) {
@@ -1423,7 +1565,7 @@ app.post('/webhooks/whatsapp', async (c) => {
             workspace_id: targetWorkspaceId,
             lead_id: leadId,
             channel: 'whatsapp',
-            status: 'open'
+            status: optOutClass.detected && optOutClass.confidence === 'ambiguous' ? 'waiting_human' : 'open'
           })
         })
         convId = newConv?.[0]?.id
@@ -1432,19 +1574,109 @@ app.post('/webhooks/whatsapp', async (c) => {
       if (convId) {
         await supabaseServiceRequest(env, '/rest/v1/conversation_messages', {
           method: 'POST',
+          headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' },
           body: JSON.stringify({
             workspace_id: targetWorkspaceId,
             conversation_id: convId,
             sender_type: 'lead',
             content: textBody,
-            review_state: 'approved'
+            review_state: 'approved',
+            ...(liveClaim?.eventId ? { inbound_event_id: liveClaim.eventId } : {}),
           })
         })
       }
+
+      if (optOutClass.detected && optOutClass.confidence === 'high' && optOutClass.scope !== 'none') {
+        const optOutRes = await persistOptOut(env, {
+          workspaceId: targetWorkspaceId,
+          leadId,
+          scope: optOutClass.scope,
+          source: 'whatsapp_webhook',
+          providerMessageId,
+          reason: optOutClass.reason,
+          phone: phoneClean,
+        })
+        if (!optOutRes.success) {
+          if (liveClaim) {
+            await transitionInboundWebhookEvent(env, liveClaim, 'failed_retryable', {
+              errorCode: optOutRes.errorCode ?? 'OPT_OUT_PERSISTENCE_FAILED',
+            }).catch(() => {})
+            claimFinalized = true
+          }
+          return c.json({
+            error: {
+              code: optOutRes.errorCode ?? 'OPT_OUT_PERSISTENCE_FAILED',
+              message: 'Opt-out persistence failed; downstream processing halted.',
+              failed_step: optOutRes.failedStep,
+              retryable: optOutRes.retryable,
+              requestId: getRequestId(c),
+            },
+          }, 503)
+        }
+        if (liveClaim) {
+          await transitionInboundWebhookEvent(env, liveClaim, 'completed')
+          claimFinalized = true
+        }
+        return c.json({
+          status: 'opt_out_recorded',
+          scope: optOutClass.scope,
+          lead_id: leadId,
+          conversation_id: convId,
+        })
+      }
+
+      if (optOutClass.detected && optOutClass.confidence === 'ambiguous') {
+        if (convId) {
+          await supabaseServiceRequest(env, `/rest/v1/conversations?id=eq.${encodeURIComponent(convId)}&workspace_id=eq.${encodeURIComponent(targetWorkspaceId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status: 'waiting_human' }),
+          }).catch(() => {})
+        }
+        if (liveClaim) {
+          await transitionInboundWebhookEvent(env, liveClaim, 'completed')
+          claimFinalized = true
+        }
+        return c.json({
+          status: 'opt_out_review_required',
+          reason: optOutClass.reason,
+          lead_id: leadId,
+          conversation_id: convId,
+        })
+      }
+
+      if (isNewLead) {
+        await autoQualifyLeadRecord(env, targetWorkspaceId, {
+          leadId,
+          name: profileName,
+          email: `${phoneClean}@inbound.whatsapp`,
+          phone: phoneClean,
+          serviceInquiry: textBody,
+        }, undefined, providerMessageId ? `wa-qual:${providerMessageId}` : `wa-qual:${leadId}`)
+      }
+      if (liveClaim) {
+        await transitionInboundWebhookEvent(env, liveClaim, 'completed')
+        claimFinalized = true
+      }
       return c.json({ status: 'received', lead_id: leadId, conversation_id: convId })
+    }
+    if (liveClaim) {
+      await transitionInboundWebhookEvent(env, liveClaim, 'failed_retryable', {
+        errorCode: 'WEBHOOK_PERSISTENCE_FAILED',
+      }).catch(() => {})
+      claimFinalized = true
     }
     return c.json({ error: { code: 'WEBHOOK_PERSISTENCE_FAILED', message: 'Failed to resolve or create lead for inbound WhatsApp message.', requestId: getRequestId(c) } }, 500)
   } catch (err) {
+    if (liveClaim && !claimFinalized && (liveClaim.claimStatus === 'claimed' || liveClaim.claimStatus === 'reclaimed')) {
+      const errorCode = err instanceof Error && err.name ? `UNEXPECTED_${err.name.toUpperCase()}` : 'UNEXPECTED_WEBHOOK_ERROR'
+      await transitionInboundWebhookEvent(env, liveClaim, 'failed_retryable', { errorCode }).catch((transitionErr) => {
+        logEvent('warn', 'whatsapp_claim_release_failed', {
+          requestId: getRequestId(c),
+          eventId: liveClaim?.eventId,
+          error: transitionErr,
+        })
+      })
+    }
     logEvent('error', 'whatsapp_webhook_failed', { requestId: getRequestId(c), error: err })
     return errorResponse(c, err)
   }
@@ -2489,6 +2721,113 @@ app.post('/leads/:id/qualify', async (c) => {
   }
 })
 
+async function authorizeManualDraft(
+  env: Env,
+  actor: { workspaceId: string; accessToken: string },
+  lead: Record<string, unknown>,
+  channel: 'email' | 'whatsapp' | 'instagram' | 'messenger' | 'internal',
+  conversationStatus: 'open' | 'waiting_human' | 'closed' = 'open'
+): Promise<{ allowed: true } | { allowed: false; reasonCode: string; reason: string }> {
+  const prefs = (lead.communication_preferences ?? {}) as Record<string, unknown>
+  const optedOut = Boolean(lead.opt_out === true || prefs.opted_out === true)
+  const emailNorm = String(lead.email_normalized ?? lead.email ?? '').trim().toLowerCase()
+  const phoneRaw = String(lead.whatsapp_number ?? lead.phone_normalized ?? lead.phone ?? '').trim()
+  const phoneDigits = phoneRaw.replace(/\D/g, '')
+
+  let suppressed = Boolean(lead.suppressed === true || prefs.suppressed === true)
+  if (!suppressed) {
+    if (!configured(env)) {
+      suppressed =
+        memorySuppressions.some(
+          (s) =>
+            s.workspace_id === actor.workspaceId &&
+            ((Boolean(emailNorm) && s.contact_identifier.toLowerCase() === emailNorm) ||
+              (Boolean(phoneRaw) && s.contact_identifier === phoneRaw) ||
+              (Boolean(phoneDigits) && s.contact_identifier.replace(/\D/g, '') === phoneDigits))
+        ) ||
+        (channel === 'email' &&
+          Boolean(emailNorm) &&
+          memoryEmailSuppressions.some(
+            (s) => s.workspace_id === actor.workspaceId && s.email_normalized === emailNorm
+          ))
+    } else {
+      const identifiers = [emailNorm, phoneRaw, phoneDigits].filter(Boolean)
+      if (identifiers.length > 0) {
+        const filters = identifiers
+          .flatMap((v) => [`value.eq.${encodeURIComponent(v)}`, `contact_identifier.eq.${encodeURIComponent(v)}`])
+          .join(',')
+        try {
+          const supRows = await supabaseServiceRequest<Array<{ id: string }>>(
+            env,
+            `/rest/v1/suppression_list?select=id&workspace_id=eq.${actor.workspaceId}&or=(${filters})&limit=1`
+          )
+          if (supRows.length > 0) suppressed = true
+        } catch {
+          return {
+            allowed: false,
+            reasonCode: 'SUPPRESSION_CHECK_FAILED',
+            reason: 'Unable to verify suppression status; draft generation blocked safely.',
+          }
+        }
+      }
+      if (!suppressed && channel === 'email' && emailNorm) {
+        try {
+          const emailSupRows = await supabaseServiceRequest<Array<{ id: string }>>(
+            env,
+            `/rest/v1/email_suppressions?select=id&workspace_id=eq.${actor.workspaceId}&email_normalized=eq.${encodeURIComponent(emailNorm)}&limit=1`
+          )
+          if (emailSupRows.length > 0) suppressed = true
+        } catch {
+          return {
+            allowed: false,
+            reasonCode: 'SUPPRESSION_CHECK_FAILED',
+            reason: 'Unable to verify email suppression status; draft generation blocked safely.',
+          }
+        }
+      }
+    }
+  }
+
+  let hasConsent = false
+  if (channel === 'email') {
+    hasConsent = configured(env)
+      ? prefs.email_consent === true
+      : typeof prefs.email_consent === 'boolean'
+        ? prefs.email_consent
+        : Boolean(lead.consent)
+  } else if (channel === 'whatsapp') {
+    hasConsent = configured(env)
+      ? prefs.whatsapp_consent === true
+      : typeof prefs.whatsapp_consent === 'boolean'
+        ? prefs.whatsapp_consent
+        : Boolean(lead.consent)
+  } else {
+    hasConsent = configured(env)
+      ? prefs.email_consent === true || prefs.whatsapp_consent === true || prefs.web_consent === true
+      : typeof lead.consent === 'boolean'
+        ? lead.consent
+        : false
+  }
+
+  const decision = canProceedToFollowUp({
+    channel,
+    hasConsent,
+    optedOut,
+    suppressed,
+    conversationStatus,
+    leadLifecycleStage: typeof lead.stage === 'string' ? lead.stage : undefined,
+    isDemoWorkspace: !configured(env),
+  })
+  if (!decision.allowed) {
+    return {
+      allowed: false,
+      reasonCode: decision.reasonCode,
+      reason: decision.reason,
+    }
+  }
+  return { allowed: true }
+}
+
 app.post('/leads/:id/reply-draft', async (c) => {
   const env = localEnv(c.env)
   try {
@@ -2496,6 +2835,10 @@ app.post('/leads/:id/reply-draft', async (c) => {
     if (!configured(env)) {
       const lead = memoryLeads.find(l => l.id === c.req.param('id') && l.workspace_id === actor.workspaceId)
       if (!lead) return c.json({ error: { code: 'LEAD_NOT_FOUND', message: 'Lead not found.' } }, 404)
+      const draftAuth = await authorizeManualDraft(env, actor, lead, 'email')
+      if (!draftAuth.allowed) {
+        return c.json({ error: { code: draftAuth.reasonCode, message: draftAuth.reason } }, 409)
+      }
       const dnaResolution = await retrieveApprovedBusinessDna(env, actor.accessToken, actor.workspaceId)
       const businessName = (dnaResolution.ok ? dnaResolution.dna.business_profile.business_name : memoryBusinessDna[actor.workspaceId]?.dna.business_profile.business_name) ?? 'our team'
       const engineCfg = memoryGrowthEngineConfig[actor.workspaceId] ?? DEFAULT_GROWTH_ENGINE_CONFIG
@@ -2545,9 +2888,12 @@ app.post('/leads/:id/reply-draft', async (c) => {
 
     if (!hasConfiguredAIProvider(env)) return c.json({ error: { code: 'AI_PROVIDER_NOT_CONFIGURED', message: 'Connect Supabase and the server-side AI provider to draft a reply.' } }, 503)
     const id = c.req.param('id')
-    const leads = await supabaseRequest<Array<Record<string, unknown>>>(env, actor.accessToken, `/rest/v1/leads?select=id,name,email_normalized,company,source,communication_preferences&id=eq.${id}&workspace_id=eq.${actor.workspaceId}&limit=1`)
+    const leads = await supabaseRequest<Array<Record<string, unknown>>>(env, actor.accessToken, `/rest/v1/leads?select=id,name,email_normalized,phone_normalized,whatsapp_number,company,source,opt_out,stage,communication_preferences&id=eq.${encodeURIComponent(id)}&workspace_id=eq.${actor.workspaceId}&limit=1`)
     if (!leads[0]) return c.json({ error: { code: 'LEAD_NOT_FOUND', message: 'Lead not found.' } }, 404)
-    if ((leads[0].communication_preferences as Record<string, unknown> | null)?.email_consent !== true) return c.json({ error: { code: 'CONSENT_REQUIRED', message: 'This lead has not consented to email. A reply draft was not generated.' } }, 409)
+    const draftAuth = await authorizeManualDraft(env, actor, leads[0], 'email')
+    if (!draftAuth.allowed) {
+      return c.json({ error: { code: draftAuth.reasonCode, message: draftAuth.reason } }, 409)
+    }
     const [configs, dnaResolution] = await Promise.all([
       supabaseRequest<Array<{ model_code: string; policy: Record<string, unknown>; enabled: boolean }>>(env, actor.accessToken, `/rest/v1/ai_configurations?select=model_code,policy,enabled&workspace_id=eq.${actor.workspaceId}&purpose=eq.qualification&limit=1`),
       retrieveApprovedBusinessDna(env, actor.accessToken, actor.workspaceId),
@@ -3100,6 +3446,16 @@ app.post('/leads/:id/conversation/ai-reply', async (c) => {
         conv = { id: crypto.randomUUID(), workspace_id: actor.workspaceId, lead_id: leadId, channel: 'web', status: 'open', created_at: new Date().toISOString(), updated_at: new Date().toISOString() }
         memoryConversations.push(conv)
       }
+      const convChannel: 'email' | 'whatsapp' | 'instagram' | 'messenger' | 'internal' =
+        conv.channel === 'email' || conv.channel === 'whatsapp' || conv.channel === 'instagram' || conv.channel === 'messenger'
+          ? conv.channel
+          : 'internal'
+      const convStatus: 'open' | 'waiting_human' | 'closed' =
+        conv.status === 'waiting_human' || conv.status === 'closed' ? conv.status : 'open'
+      const draftAuth = await authorizeManualDraft(env, actor, lead, convChannel, convStatus)
+      if (!draftAuth.allowed) {
+        return c.json({ error: { code: draftAuth.reasonCode, message: draftAuth.reason } }, 409)
+      }
       const dnaResolution = await retrieveApprovedBusinessDna(env, actor.accessToken, actor.workspaceId)
       const messages = memoryMessages.filter(m => m.conversation_id === conv!.id && m.workspace_id === actor.workspaceId)
       const latestLeadMsg = [...messages].reverse().find(m => m.sender_type === 'lead')?.content || lead.service || 'Interested in learning more.'
@@ -3129,6 +3485,7 @@ app.post('/leads/:id/conversation/ai-reply', async (c) => {
           direction: 'inbound',
           latestMessage: latestLeadMsg,
           history: messages.map(m => ({ sender_type: m.sender_type, content: m.content })),
+          optedOut: false,
         },
         { leadId, conversationId: conv.id }
       )
@@ -3156,14 +3513,24 @@ app.post('/leads/:id/conversation/ai-reply', async (c) => {
     }
 
     const [leads, convRows, configs, knowledgeRows, dnaResolution] = await Promise.all([
-      supabaseRequest<Array<Record<string, unknown>>>(env, actor.accessToken, `/rest/v1/leads?select=id,name,email_normalized,company,source,status&id=eq.${leadId}&workspace_id=eq.${actor.workspaceId}&limit=1`),
-      supabaseRequest<Array<{ id: string }>>(env, actor.accessToken, `/rest/v1/conversations?select=id&lead_id=eq.${leadId}&workspace_id=eq.${actor.workspaceId}&limit=1`),
+      supabaseRequest<Array<Record<string, unknown>>>(env, actor.accessToken, `/rest/v1/leads?select=id,name,email_normalized,phone_normalized,whatsapp_number,company,source,status,opt_out,stage,communication_preferences&id=eq.${encodeURIComponent(leadId)}&workspace_id=eq.${actor.workspaceId}&limit=1`),
+      supabaseRequest<Array<{ id: string; status?: string; channel?: string }>>(env, actor.accessToken, `/rest/v1/conversations?select=id,status,channel&lead_id=eq.${encodeURIComponent(leadId)}&workspace_id=eq.${actor.workspaceId}&limit=1`),
       supabaseRequest<Array<{ model_code: string; policy: Record<string, unknown>; enabled: boolean }>>(env, actor.accessToken, `/rest/v1/ai_configurations?select=model_code,policy,enabled&workspace_id=eq.${actor.workspaceId}&purpose=eq.qualification&limit=1`),
       supabaseRequest<Array<{ title: string; content: string }>>(env, actor.accessToken, `/rest/v1/knowledge_documents?select=title,content&workspace_id=eq.${actor.workspaceId}&approved=eq.true&limit=20`),
       retrieveApprovedBusinessDna(env, actor.accessToken, actor.workspaceId),
     ])
     const lead = leads[0]
     if (!lead) return c.json({ error: { code: 'LEAD_NOT_FOUND', message: 'Lead not found.' } }, 404)
+    const convChannel: 'email' | 'whatsapp' | 'instagram' | 'messenger' | 'internal' =
+      convRows[0]?.channel === 'email' || convRows[0]?.channel === 'whatsapp' || convRows[0]?.channel === 'instagram' || convRows[0]?.channel === 'messenger'
+        ? convRows[0].channel
+        : 'internal'
+    const convStatus: 'open' | 'waiting_human' | 'closed' =
+      convRows[0]?.status === 'waiting_human' || convRows[0]?.status === 'closed' ? convRows[0].status : 'open'
+    const draftAuth = await authorizeManualDraft(env, actor, lead, convChannel, convStatus)
+    if (!draftAuth.allowed) {
+      return c.json({ error: { code: draftAuth.reasonCode, message: draftAuth.reason } }, 409)
+    }
     let convId = convRows[0]?.id
     if (!convId) {
       const created = await supabaseRequest<Array<{ id: string }>>(env, actor.accessToken, '/rest/v1/conversations', { method: 'POST', headers: { Prefer: 'return=representation' }, body: JSON.stringify({ workspace_id: actor.workspaceId, lead_id: leadId, channel: 'web', status: 'open' }) })
@@ -3193,6 +3560,7 @@ app.post('/leads/:id/conversation/ai-reply', async (c) => {
         direction: 'inbound',
         latestMessage: latestLeadMsg,
         history: messages,
+        optedOut: false,
       },
       { leadId, conversationId: convId }
     )
@@ -4750,7 +5118,7 @@ app.post('/appointments/:id/visited', async (c) => {
   } catch (error) { return errorResponse(c, error) }
 })
 
-// 7. Telephony Missed-Call Recovery Webhook
+// 7. Telephony Missed-Call Recovery Webhook (Persist-first, fail-closed, orchestrator-routed)
 app.post('/webhooks/telephony/missed-call', async (c) => {
   const env = localEnv(c.env)
   if (configured(env)) {
@@ -4760,116 +5128,353 @@ app.post('/webhooks/telephony/missed-call', async (c) => {
     }
   }
   const body = await c.req.json().catch(() => null)
-  const callerNumber = body?.caller_number ?? body?.from ?? (!configured(env) ? '+1 (305) 555-0122' : '')
-  if (!callerNumber) return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Missing caller_number.' } }, 422)
-  const callerName = body?.caller_name ?? 'Inbound Caller'
-  const targetWorkspaceId = body?.workspace_id ?? demoWorkspace
-  const ws = memoryWorkspaces.find(w => w.id === targetWorkspaceId)
-  const businessName = ws?.name ?? 'our team'
+  const callerNumber = typeof body?.caller_number === 'string' && body.caller_number.trim()
+    ? body.caller_number.trim()
+    : typeof body?.from === 'string' && body.from.trim()
+      ? body.from.trim()
+      : ''
+  if (!callerNumber) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Missing caller_number.' } }, 422)
+  }
+  const callerName = typeof body?.caller_name === 'string' && body.caller_name.trim()
+    ? body.caller_name.trim()
+    : 'Inbound Caller'
+  const rawWorkspaceId = typeof body?.workspace_id === 'string' ? body.workspace_id.trim() : ''
   const now = new Date().toISOString()
+  const normalizedDigits = callerNumber.replace(/\D/g, '')
 
-  // Real Meta WhatsApp Cloud API Outbound Recovery Dispatch
-  const waResult = await sendMetaWhatsAppMessage(
-    env,
-    callerNumber,
-    `Hello! We noticed we missed your call at ${businessName}. How can our AI concierge assist you right away?`
-  ).catch(err => {
-    console.error('WhatsApp recovery send error:', err)
-    return { status: 'failed' as const, provider: 'meta_whatsapp_cloud_api' }
-  })
-
-  // If Supabase is configured, persist to missed_call_events table
-  if (configured(env)) {
-    try {
-      if (env.SUPABASE_SERVICE_ROLE_KEY) {
-        await supabaseServiceRequest(env, '/rest/v1/missed_call_events', {
-          method: 'POST',
-          body: JSON.stringify({
-            workspace_id: demoWorkspace,
-            caller_number: callerNumber,
-            recovery_status: 'recovery_message_sent',
-            recovery_channel: 'whatsapp'
-          })
-        })
+  // 1. Resolve & verify workspace via trusted mapping (never fall back to demoWorkspace)
+  let verifiedWorkspace: { id: string; name: string } | null = null
+  if (rawWorkspaceId) {
+    if (configured(env)) {
+      const wsRows = await supabaseServiceRequest<Array<{ id: string; name: string }>>(
+        env,
+        `/rest/v1/workspaces?select=id,name&id=eq.${encodeURIComponent(rawWorkspaceId)}&limit=1`
+      ).catch(() => [])
+      if (wsRows[0]?.id) {
+        verifiedWorkspace = { id: String(wsRows[0].id), name: String(wsRows[0].name || 'our team') }
       }
-    } catch (dbErr) {
-      console.error('Supabase missed call persistence error:', dbErr)
+    } else {
+      const ws = memoryWorkspaces.find((w) => w.id === rawWorkspaceId)
+      if (ws) {
+        verifiedWorkspace = { id: ws.id, name: ws.name }
+      }
     }
   }
 
-  let lead = memoryLeads.find(l => l.phone && l.phone.replace(/\D/g, '') === callerNumber.replace(/\D/g, ''))
-  let isNew = false
+  if (!verifiedWorkspace) {
+    memoryWebhookLogs.unshift({
+      id: `wh-mc-${crypto.randomUUID()}`,
+      event: 'telephony.missed_call.unverified_workspace',
+      workspace_id: rawWorkspaceId || 'unverified',
+      caller_number: callerNumber,
+      created_at: now,
+    } as any)
+    logEvent('warn', 'missed_call_workspace_unverified', { callerSuffix: normalizedDigits.slice(-4) })
+    return c.json({
+      data: {
+        success: true,
+        status: 'human_follow_up_required',
+        reason: rawWorkspaceId ? 'WORKSPACE_UNVERIFIED' : 'WORKSPACE_REQUIRED',
+        recovery_message_dispatched: false,
+        human_task_created: false,
+        channel: 'whatsapp',
+      },
+    }, 202)
+  }
 
-  if (!lead) {
-    isNew = true
-    lead = {
-      id: `lead-mc-${Date.now()}`,
-      workspace_id: demoWorkspace,
-      name: callerName,
-      email: `${callerNumber.replace(/\D/g, '')}@telephony.inbound`,
-      phone: callerNumber,
-      whatsapp_number: callerNumber,
-      company: 'Missed Call Recovery',
-      service: 'Inbound phone call missed after hours. Automated WhatsApp engagement dispatched.',
-      status: 'contacted',
-      stage: 'CONTACTED',
-      stage_entered_at: now,
-      stage_history: [
-        { to: 'NEW', at: now, reason: 'Missed Phone Call' },
-        { from: 'NEW', to: 'CONTACTED', at: now, reason: 'Instant WhatsApp Auto-Response' }
-      ],
-      recovery_score: 80,
-      recovery_priority: 'Hot Recovery',
-      recovery_breakdown: { intent: 25, budgetFit: 20, timeline: 15, engagement: 8, sourceQuality: 8, followUpGap: 4 },
-      leakage_status: 'Recovered',
-      source: 'missed_call',
-      created_at: now,
-      last_activity_at: now,
-      consent: true,
-      crm_sync_status: 'synced',
-      duplicate_count: 0,
-      assigned_agent_id: 'agent-1',
-      assigned_agent_name: 'Christian Sterling',
-      activity_logs: [
-        {
-          id: `act-${crypto.randomUUID()}`,
-          action: 'MISSED_CALL_CAPTURED',
-          details: `Missed call from ${callerNumber} captured. Instant WhatsApp recovery message dispatched in 12s via ${waResult.provider}.`,
-          created_at: now,
-          actor: 'Telephony Recovery Layer'
-        },
-        {
-          id: `act-${crypto.randomUUID()}`,
-          action: 'CALLBACK_TASK_CREATED',
-          details: `High-priority callback task assigned to Christian Sterling.`,
-          created_at: now,
-          actor: 'Routing Engine'
-        }
-      ]
-    }
-    memoryLeads.unshift(lead)
-  } else {
-    lead.activity_logs = lead.activity_logs ?? []
-    lead.activity_logs.unshift({
-      id: `act-${crypto.randomUUID()}`,
-      action: 'REPEAT_MISSED_CALL',
-      details: `Repeat missed call received from ${callerNumber}. Urgent callback alert dispatched.`,
-      created_at: now,
-      actor: 'Telephony Recovery Layer'
+  const workspaceId = verifiedWorkspace.id
+
+  // 2. Persist missed-call event BEFORE lead lookup, policy evaluation, or orchestration
+  let eventId = `mc-${crypto.randomUUID()}`
+  if (configured(env) && env.SUPABASE_SERVICE_ROLE_KEY) {
+    const persisted = await supabaseServiceRequest<Array<{ id?: string }>>(env, '/rest/v1/missed_call_events', {
+      method: 'POST',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify({
+        workspace_id: workspaceId,
+        caller_number: callerNumber,
+        recovery_status: 'received',
+        recovery_channel: 'whatsapp',
+      }),
+    }).catch((dbErr) => {
+      console.error('Supabase missed call persistence error:', dbErr)
+      return []
     })
+    if (persisted[0]?.id) eventId = String(persisted[0].id)
+  }
+  memoryWebhookLogs.unshift({
+    id: eventId,
+    event: 'telephony.missed_call.received',
+    workspace_id: workspaceId,
+    caller_number: callerNumber,
+    created_at: now,
+  } as any)
+
+  // 3. Look up or create lead strictly scoped to the verified workspace
+  let leadRecord: Record<string, any> | undefined
+  let isNew = false
+  if (configured(env)) {
+    const rows = await supabaseServiceRequest<Array<Record<string, any>>>(
+      env,
+      `/rest/v1/leads?select=id,name,phone_normalized,opt_out,stage,communication_preferences&workspace_id=eq.${encodeURIComponent(workspaceId)}&phone_normalized=eq.${encodeURIComponent(normalizedDigits)}&limit=1`
+    ).catch(() => [])
+    if (rows[0]) {
+      leadRecord = rows[0]
+    } else {
+      isNew = true
+      const created = await supabaseServiceRequest<Array<Record<string, any>>>(env, '/rest/v1/leads', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({
+          workspace_id: workspaceId,
+          name: callerName,
+          phone_normalized: normalizedDigits,
+          source: 'missed_call',
+          status: 'new',
+          communication_preferences: { whatsapp_consent: false },
+        }),
+      }).catch(() => [])
+      leadRecord = created[0]
+    }
+  } else {
+    let memLead = memoryLeads.find(
+      (l) =>
+        l.workspace_id === workspaceId &&
+        Boolean(l.phone) &&
+        String(l.phone).replace(/\D/g, '') === normalizedDigits
+    )
+    if (!memLead) {
+      isNew = true
+      memLead = {
+        id: `lead-mc-${crypto.randomUUID().slice(0, 8)}`,
+        workspace_id: workspaceId,
+        name: callerName,
+        email: `${normalizedDigits || 'unknown'}@telephony.inbound`,
+        phone: callerNumber,
+        whatsapp_number: callerNumber,
+        company: 'Missed Call Recovery',
+        service: 'Inbound phone call missed. Awaiting policy & consent review.',
+        status: 'new',
+        stage: 'NEW',
+        stage_entered_at: now,
+        stage_history: [{ to: 'NEW', at: now, reason: 'Missed Phone Call' }],
+        recovery_score: 50,
+        recovery_priority: 'Warm Recovery',
+        leakage_status: 'None',
+        source: 'missed_call',
+        created_at: now,
+        last_activity_at: now,
+        consent: false,
+        communication_preferences: { whatsapp_consent: false },
+        crm_sync_status: 'pending',
+        duplicate_count: 0,
+        activity_logs: [
+          {
+            id: `act-${crypto.randomUUID()}`,
+            action: 'MISSED_CALL_CAPTURED',
+            details: `Missed call from ${callerNumber} persisted prior to orchestration.`,
+            created_at: now,
+            actor: 'Telephony Recovery Layer',
+          },
+        ],
+      } as any
+      memoryLeads.unshift(memLead!)
+    } else {
+      memLead.activity_logs = memLead.activity_logs ?? []
+      memLead.activity_logs.unshift({
+        id: `act-${crypto.randomUUID()}`,
+        action: 'REPEAT_MISSED_CALL',
+        details: `Repeat missed call received from ${callerNumber}.`,
+        created_at: now,
+        actor: 'Telephony Recovery Layer',
+      })
+    }
+    leadRecord = memLead as any
+  }
+
+  const leadId = leadRecord?.id ? String(leadRecord.id) : undefined
+  const prefs = (leadRecord?.communication_preferences ?? {}) as Record<string, unknown>
+
+  // 4. Authoritative opt-out, suppression, and explicit consent checks
+  const optedOut = Boolean(leadRecord?.opt_out === true || prefs.opted_out === true)
+  const suppressed = Boolean(
+    leadRecord?.suppressed === true ||
+    prefs.suppressed === true ||
+    (configured(env) && env.SUPABASE_SERVICE_ROLE_KEY && normalizedDigits
+      ? (await supabaseServiceRequest<Array<{ id: string }>>(
+          env,
+          `/rest/v1/suppression_list?select=id&workspace_id=eq.${encodeURIComponent(workspaceId)}&value=eq.${encodeURIComponent(normalizedDigits)}&limit=1`
+        ).catch(() => [])).length > 0
+      : false)
+  )
+  const explicitWhatsappConsent = prefs.whatsapp_consent === true
+
+  const createHumanFollowUpTask = async (reason: string) => {
+    await persistWorkspaceNotification(
+      env,
+      {
+        workspaceId,
+        category: 'missed_call_followup',
+        title: `Missed call follow-up required: ${callerName}`,
+        body: `Caller ${callerNumber} (${reason}). Automatic WhatsApp was not sent.`,
+        entityType: 'lead',
+        entityId: leadId ?? eventId,
+        idempotencyKey: `mc-task:${eventId}`,
+      },
+      memoryNotifications
+    ).catch(() => {})
+    if (configured(env) && env.SUPABASE_SERVICE_ROLE_KEY) {
+      await supabaseServiceRequest(env, '/rest/v1/tasks', {
+        method: 'POST',
+        body: JSON.stringify({
+          workspace_id: workspaceId,
+          lead_id: leadId ?? null,
+          title: `Manual callback required for ${callerName}`,
+          description: `Missed call from ${callerNumber}. Reason: ${reason}.`,
+          status: 'open',
+          priority: 'high',
+        }),
+      }).catch(() => {})
+    }
+    if (!configured(env) && leadRecord) {
+      leadRecord.activity_logs = leadRecord.activity_logs ?? []
+      leadRecord.activity_logs.unshift({
+        id: `act-${crypto.randomUUID()}`,
+        action: 'CALLBACK_TASK_CREATED',
+        details: `Manual follow-up task created (${reason}). No automatic WhatsApp sent.`,
+        created_at: now,
+        actor: 'Telephony Recovery Layer',
+      })
+    }
+  }
+
+  if (optedOut || suppressed) {
+    return c.json({
+      data: {
+        success: true,
+        event_id: eventId,
+        workspace_id: workspaceId,
+        lead_id: leadId,
+        is_new: isNew,
+        status: 'blocked',
+        reason: optedOut ? 'OPTED_OUT' : 'SUPPRESSED',
+        recovery_message_dispatched: false,
+        human_task_created: false,
+        channel: 'whatsapp',
+      },
+    }, 202)
+  }
+
+  if (!explicitWhatsappConsent) {
+    await createHumanFollowUpTask('MISSING_CHANNEL_CONSENT')
+    return c.json({
+      data: {
+        success: true,
+        event_id: eventId,
+        workspace_id: workspaceId,
+        lead_id: leadId,
+        is_new: isNew,
+        status: 'human_follow_up_required',
+        reason: 'MISSING_CHANNEL_CONSENT',
+        recovery_message_dispatched: false,
+        human_task_created: true,
+        channel: 'whatsapp',
+      },
+    }, 202)
+  }
+
+  // 5. Eligible call: route through central LangGraph orchestrator (never send directly from webhook)
+  const dna = await resolveApprovedBusinessDnaSnapshot({
+    env,
+    workspaceId,
+    memoryBusinessDna,
+    memoryBusinessDnaVersions,
+  }).catch(() => ({ ok: false as const, dna: undefined, version: null }))
+
+  if (!dna.ok || !dna.dna) {
+    await createHumanFollowUpTask('DNA_NOT_APPROVED')
+    return c.json({
+      data: {
+        success: true,
+        event_id: eventId,
+        workspace_id: workspaceId,
+        lead_id: leadId,
+        is_new: isNew,
+        status: 'human_follow_up_required',
+        reason: 'DNA_NOT_APPROVED',
+        recovery_message_dispatched: false,
+        human_task_created: true,
+        channel: 'whatsapp',
+      },
+    }, 202)
+  }
+
+  const pipelineResult = await runLeadPipelineGraph(
+    {
+      workspaceId,
+      model: 'gpt-4o-mini',
+      businessDna: dna.dna,
+      dnaApproved: true,
+      dnaVersion: dna.version ?? 1,
+      dnaWorkspaceId: workspaceId,
+      dnaStatus: 'approved',
+    },
+    {
+      leadId,
+      leadName: String(leadRecord?.name ?? callerName),
+      phone: callerNumber,
+      serviceInquiry: 'Missed inbound phone call requesting callback.',
+      latestMessage: `Missed inbound phone call from ${callerName} (${callerNumber})`,
+      channel: 'whatsapp',
+      optedOut: false,
+      suppressed: false,
+      channelConsent: true,
+      leadLifecycleStage: typeof leadRecord?.stage === 'string' ? leadRecord.stage : undefined,
+    }
+  ).catch((err) => {
+    logEvent('warn', 'missed_call_pipeline_failed', { workspaceId, error: err })
+    return null
+  })
+
+  if (!pipelineResult) {
+    await createHumanFollowUpTask('ORCHESTRATION_FAILED')
+    return c.json({
+      data: {
+        success: true,
+        event_id: eventId,
+        workspace_id: workspaceId,
+        lead_id: leadId,
+        is_new: isNew,
+        status: 'human_follow_up_required',
+        reason: 'ORCHESTRATION_FAILED',
+        recovery_message_dispatched: false,
+        human_task_created: true,
+        channel: 'whatsapp',
+      },
+    }, 202)
+  }
+
+  const needsHumanTask = pipelineResult.nextStep === 'human_handover'
+  if (needsHumanTask) {
+    await createHumanFollowUpTask(pipelineResult.handoverDecision?.reasonCode ?? 'HUMAN_HANDOVER')
   }
 
   return c.json({
     data: {
       success: true,
-      lead_id: lead.id,
-      lead,
+      event_id: eventId,
+      workspace_id: workspaceId,
+      lead_id: leadId,
       is_new: isNew,
-      recovery_message_dispatched: true,
+      status: 'orchestrated',
+      orchestration_next_step: pipelineResult.nextStep,
+      booking_eligibility: pipelineResult.bookingEligibility,
+      follow_up_eligibility: pipelineResult.followUpEligibility,
+      recovery_message_dispatched: false,
+      human_task_created: needsHumanTask,
       channel: 'whatsapp',
-      provider: waResult.provider,
-      recovery_message: `Hello! We noticed we missed your call at Prestige Luxury Realty. How can our AI concierge assist you right away?`
-    }
+    },
   }, 201)
 })
 
@@ -6316,6 +6921,69 @@ app.onError((error, c) => {
   return c.json({ error: { code: 'INTERNAL_ERROR', message: 'Something went wrong.', requestId } }, 500)
 })
 
+const QUALIFICATION_PREFERENCE_KEYS = [
+  'service',
+  'budget',
+  'location',
+  'timeline',
+  'recovery_score',
+] as const
+
+const PROTECTED_CONSENT_KEYS = new Set<string>([
+  'email_consent',
+  'whatsapp_consent',
+  'opted_out',
+])
+
+const UNSAFE_OBJECT_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype'])
+
+function isValidNonMutatingTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && !Number.isNaN(Date.parse(value))
+}
+
+/**
+ * Validates existing `communication_preferences` and safely merges only allowlisted
+ * qualification fields while preserving unknown keys and explicitly protecting consent keys.
+ */
+export function mergeQualificationCommunicationPreferences(
+  rawPreferences: unknown,
+  qualificationFields: Record<string, unknown>
+): { ok: true; merged: Record<string, unknown> } | { ok: false; reason: 'invalid_preferences' } {
+  if (typeof rawPreferences !== 'object' || rawPreferences === null || Array.isArray(rawPreferences)) {
+    return { ok: false, reason: 'invalid_preferences' }
+  }
+
+  const merged: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(rawPreferences as Record<string, unknown>)) {
+    if (UNSAFE_OBJECT_KEYS.has(key)) continue
+    merged[key] = value
+  }
+
+  for (const key of QUALIFICATION_PREFERENCE_KEYS) {
+    if (PROTECTED_CONSENT_KEYS.has(key)) continue
+    if (Object.prototype.hasOwnProperty.call(qualificationFields, key) && qualificationFields[key] !== undefined) {
+      merged[key] = qualificationFields[key]
+    }
+  }
+
+  return { ok: true, merged }
+}
+
+type CasPrefsPatchOutcome =
+  | { outcome: 'updated' }
+  | { outcome: 'conflict' }
+  | { outcome: 'failed'; reason: string; status?: number }
+
+// Option B limitation: supabaseRequest / supabaseServiceRequest discard response.status on 2xx (!response.ok check only),
+// so an unusual HTTP 201/202 response containing an array cannot be distinguished from HTTP 200 without modifying worker/src/supabase.ts.
+// HTTP 204 (empty body -> null), 4xx/5xx (throws SupabaseHttpError), malformed JSON, and non-array 2xx bodies all resolve to 'failed'.
+function classifyCasPatchPayload(payload: unknown): CasPrefsPatchOutcome {
+  if (Array.isArray(payload)) {
+    return payload.length > 0 ? { outcome: 'updated' } : { outcome: 'conflict' }
+  }
+  return { outcome: 'failed', reason: 'non_array_body' }
+}
+
 async function autoQualifyLeadRecord(
   env: RuntimeEnv,
   workspaceId: string,
@@ -6366,23 +7034,125 @@ async function autoQualifyLeadRecord(
     : <T>(p: string, init?: RequestInit) => supabaseServiceRequest<T>(env, p, init)
 
   if (dnaResolution.ok) {
-    const nextStatus = evaluation.qualification_status === 'disqualified' ? 'unqualified' : evaluation.qualification_status === 'qualified' ? 'qualified' : undefined
-    await writeFn(`/rest/v1/leads?id=eq.${encodeURIComponent(leadInput.leadId)}&workspace_id=eq.${encodeURIComponent(workspaceId)}`, {
-      method: 'PATCH',
-      headers: { Prefer: 'return=minimal' },
-      body: JSON.stringify({
-        ...(nextStatus ? { status: nextStatus } : {}),
-        communication_preferences: {
-          service: leadInput.serviceInquiry ?? '',
-          budget: leadInput.budgetText ?? '',
-          location: leadInput.location ?? '',
-          timeline: leadInput.timelineText ?? '',
-          recovery_score: evaluation.score,
-        },
-      }),
-    }).catch((err) => {
-      logEvent('warn', 'lead_qualification_prefs_patch_failed', { workspaceId, leadId: leadInput.leadId, error: err })
-    })
+    const qualificationFields: Record<string, unknown> = {
+      service: leadInput.serviceInquiry ?? '',
+      budget: leadInput.budgetText ?? '',
+      location: leadInput.location ?? '',
+      timeline: leadInput.timelineText ?? '',
+      recovery_score: evaluation.score,
+    }
+    const MAX_CAS_ATTEMPTS = 2
+    const encodedLeadId = encodeURIComponent(leadInput.leadId)
+    const encodedWorkspaceId = encodeURIComponent(workspaceId)
+
+    for (let attempt = 1; attempt <= MAX_CAS_ATTEMPTS; attempt++) {
+      let leadRows: unknown
+      try {
+        leadRows = await writeFn<unknown>(
+          `/rest/v1/leads?id=eq.${encodedLeadId}&workspace_id=eq.${encodedWorkspaceId}&select=communication_preferences,updated_at`
+        )
+      } catch (err) {
+        logEvent('warn', 'lead_qualification_prefs_read_failed', {
+          workspaceId,
+          leadId: leadInput.leadId,
+          attempt,
+          reason: err instanceof SupabaseHttpError ? 'http_error' : 'read_failed',
+          ...(err instanceof SupabaseHttpError ? { status: err.status } : {}),
+        })
+        break
+      }
+
+      if (!Array.isArray(leadRows)) {
+        logEvent('warn', 'lead_qualification_prefs_read_failed', {
+          workspaceId,
+          leadId: leadInput.leadId,
+          attempt,
+          reason: 'non_array_body',
+        })
+        break
+      }
+
+      if (leadRows.length === 0) {
+        logEvent('warn', 'lead_qualification_prefs_cas_unmatched', {
+          workspaceId,
+          leadId: leadInput.leadId,
+          attempt,
+          reason: 'zero_rows_matched_or_rls',
+        })
+        break
+      }
+
+      const row = leadRows[0] as Record<string, unknown> | null | undefined
+      const observedUpdatedAt = row?.updated_at
+      if (!isValidNonMutatingTimestamp(observedUpdatedAt)) {
+        logEvent('warn', 'lead_qualification_prefs_invalid_timestamp', {
+          workspaceId,
+          leadId: leadInput.leadId,
+          attempt,
+          reason: 'invalid_updated_at',
+        })
+        break
+      }
+
+      const mergeResult = mergeQualificationCommunicationPreferences(row?.communication_preferences, qualificationFields)
+      if (!mergeResult.ok) {
+        logEvent('warn', 'lead_qualification_prefs_unmergeable', {
+          workspaceId,
+          leadId: leadInput.leadId,
+          attempt,
+          reason: mergeResult.reason,
+        })
+        break
+      }
+
+      let patchOutcome: CasPrefsPatchOutcome
+      try {
+        const patchPayload = await writeFn<unknown>(
+          `/rest/v1/leads?id=eq.${encodedLeadId}&workspace_id=eq.${encodedWorkspaceId}&updated_at=eq.${encodeURIComponent(observedUpdatedAt)}`,
+          {
+            method: 'PATCH',
+            headers: { Prefer: 'return=representation' },
+            body: JSON.stringify({
+              communication_preferences: mergeResult.merged,
+              updated_at: new Date().toISOString(),
+            }),
+          }
+        )
+        patchOutcome = classifyCasPatchPayload(patchPayload)
+      } catch (err) {
+        patchOutcome = {
+          outcome: 'failed',
+          reason: err instanceof SupabaseHttpError ? 'http_error' : 'request_failed',
+          ...(err instanceof SupabaseHttpError ? { status: err.status } : {}),
+        }
+      }
+
+      if (patchOutcome.outcome === 'updated') {
+        break
+      }
+
+      if (patchOutcome.outcome === 'conflict') {
+        if (attempt < MAX_CAS_ATTEMPTS) {
+          continue
+        }
+        logEvent('warn', 'lead_qualification_prefs_cas_unmatched', {
+          workspaceId,
+          leadId: leadInput.leadId,
+          attempt,
+          reason: 'zero_rows_matched_or_rls',
+        })
+        break
+      }
+
+      logEvent('warn', 'lead_qualification_prefs_patch_failed', {
+        workspaceId,
+        leadId: leadInput.leadId,
+        attempt,
+        reason: patchOutcome.reason,
+        ...(patchOutcome.status !== undefined ? { status: patchOutcome.status } : {}),
+      })
+      break
+    }
   }
 
   await ingestWorkflowEvent(

@@ -179,64 +179,86 @@ test('API: Business DNA, 3-package gating, and admin approval work end to end', 
 
 test('Business DNA: website scrape-and-fill validates URL, invokes Scrapfly/AI agent, and never auto-approves', async () => {
   const clientHeaders = { Authorization: 'Bearer buildicy-session-client-token', 'Content-Type': 'application/json' }
+  const scrapflyEnv = { DEMO_MODE: 'true', SCRAPFLY_API_KEY: 'test-scrapfly-key' }
 
   const badUrlRes = await app.request('/api/v1/business-dna/scrape-and-fill', {
     method: 'POST',
     headers: clientHeaders,
     body: JSON.stringify({ website_url: 'http://127.0.0.1:8787' }),
-  })
+  }, scrapflyEnv)
   assert.equal(badUrlRes.status, 422)
 
   const jsUrlRes = await app.request('/api/v1/business-dna/scrape-and-fill', {
     method: 'POST',
     headers: clientHeaders,
     body: JSON.stringify({ website_url: 'javascript:alert(1)' }),
-  })
+  }, scrapflyEnv)
   assert.equal(jsUrlRes.status, 422)
 
-  // Bare domain without https:// scheme is normalized automatically
-  const okRes = await app.request('/api/v1/business-dna/scrape-and-fill', {
-    method: 'POST',
-    headers: clientHeaders,
-    body: JSON.stringify({
-      website_url: 'example.com',
-      current_dna: {
-        business_rules_and_restrictions: {
-          qualification_rules: ['Human-authored rule: require verified budget'],
-          ai_restrictions: ['Human-authored restriction: never promise ROI'],
-          handover_triggers: ['Ask for human broker'],
-        },
-      },
-    }),
-  })
-  assert.equal(okRes.status, 200)
-  const payload = (await okRes.json()) as {
-    data: {
-      scraped: { url: string; scrapfly_installed: boolean }
-      suggested_dna: {
-        business_profile: { business_name: string }
-        services_and_products: { offerings: string[] }
-        website_extraction: { website_url: string; extraction_status: string; extracted_summary: string }
-        business_rules_and_restrictions: { qualification_rules: string[]; ai_restrictions: string[]; handover_triggers: string[] }
-        client_approved: boolean
-      }
-      field_provenance: { ai_filled: string[]; human_only: string[]; missing_for_human: string[] }
-      agent_execution: { agentName: string; orchestrationEngine: string }
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const target = String(input)
+    if (target.startsWith('https://api.scrapfly.io/scrape')) {
+      return new Response(
+        JSON.stringify({
+          result: {
+            content: '<html><head><title>Example Advisory</title><meta name="description" content="Trusted luxury advisory services."></head><body><h1>Luxury Advisory Services</h1></body></html>',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
     }
+    return originalFetch(input, init)
+  }) as typeof fetch
+
+  try {
+    // Bare domain without https:// scheme is normalized automatically
+    const okRes = await app.request('/api/v1/business-dna/scrape-and-fill', {
+      method: 'POST',
+      headers: clientHeaders,
+      body: JSON.stringify({
+        website_url: 'example.com',
+        current_dna: {
+          business_rules_and_restrictions: {
+            qualification_rules: ['Human-authored rule: require verified budget'],
+            ai_restrictions: ['Human-authored restriction: never promise ROI'],
+            handover_triggers: ['Ask for human broker'],
+          },
+        },
+      }),
+    }, scrapflyEnv)
+    assert.equal(okRes.status, 200)
+    const payload = (await okRes.json()) as {
+      data: {
+        scraped: { url: string; scrapfly_installed: boolean }
+        suggested_dna: {
+          business_profile: { business_name: string }
+          services_and_products: { offerings: string[] }
+          website_extraction: { website_url: string; extraction_status: string; extracted_summary: string }
+          business_rules_and_restrictions: { qualification_rules: string[]; ai_restrictions: string[]; handover_triggers: string[] }
+          client_approved: boolean
+        }
+        field_provenance: { ai_filled: string[]; human_only: string[]; missing_for_human: string[] }
+        agent_execution: { agentName: string; orchestrationEngine: string }
+      }
+    }
+    assert.equal(payload.data.scraped.url, 'https://example.com')
+    assert.equal(typeof payload.data.scraped.scrapfly_installed, 'boolean')
+    assert.equal(payload.data.scraped.scrapfly_installed, true)
+    assert.equal(payload.data.suggested_dna.website_extraction.website_url, 'https://example.com')
+    assert.equal(payload.data.suggested_dna.website_extraction.extraction_status, 'extracted')
+    assert.ok(payload.data.suggested_dna.website_extraction.extracted_summary.length > 0)
+    assert.ok(payload.data.suggested_dna.services_and_products.offerings.length > 0)
+    assert.deepEqual(payload.data.suggested_dna.business_rules_and_restrictions.qualification_rules, ['Human-authored rule: require verified budget'])
+    assert.deepEqual(payload.data.suggested_dna.business_rules_and_restrictions.ai_restrictions, ['Human-authored restriction: never promise ROI'])
+    assert.ok(payload.data.field_provenance.ai_filled.includes('website_extraction.extracted_summary'))
+    assert.ok(payload.data.field_provenance.human_only.includes('business_rules_and_restrictions.ai_restrictions'))
+    assert.equal(payload.data.suggested_dna.client_approved, false)
+    assert.equal(payload.data.agent_execution.agentName, 'business-analysis')
+    assert.equal(payload.data.agent_execution.orchestrationEngine, 'langgraph')
+  } finally {
+    globalThis.fetch = originalFetch
   }
-  assert.equal(payload.data.scraped.url, 'https://example.com')
-  assert.equal(payload.data.scraped.scrapfly_installed, true)
-  assert.equal(payload.data.suggested_dna.website_extraction.website_url, 'https://example.com')
-  assert.equal(payload.data.suggested_dna.website_extraction.extraction_status, 'extracted')
-  assert.ok(payload.data.suggested_dna.website_extraction.extracted_summary.length > 0)
-  assert.ok(payload.data.suggested_dna.services_and_products.offerings.length > 0)
-  assert.deepEqual(payload.data.suggested_dna.business_rules_and_restrictions.qualification_rules, ['Human-authored rule: require verified budget'])
-  assert.deepEqual(payload.data.suggested_dna.business_rules_and_restrictions.ai_restrictions, ['Human-authored restriction: never promise ROI'])
-  assert.ok(payload.data.field_provenance.ai_filled.includes('website_extraction.extracted_summary'))
-  assert.ok(payload.data.field_provenance.human_only.includes('business_rules_and_restrictions.ai_restrictions'))
-  assert.equal(payload.data.suggested_dna.client_approved, false)
-  assert.equal(payload.data.agent_execution.agentName, 'business-analysis')
-  assert.equal(payload.data.agent_execution.orchestrationEngine, 'langgraph')
 
   const indiaGeo = inferTimezoneFromLocation('Coimbatore, Tamil Nadu, India')
   assert.equal(indiaGeo?.timezone, 'Asia/Kolkata')

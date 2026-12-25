@@ -8,3 +8,16 @@ DEMO_MODE = "false"
 
 [triggers]
 crons = ["*/1 * * * *"]
+
+# Local Cloudflare emulation only: `wrangler dev --env development` (with `.dev.vars.development`).
+# Do not run bare `wrangler deploy` without an explicit environment target.
+[env.development]
+name = "buildicy-api-dev"
+
+[env.development.vars]
+APP_ENV = "development"
+APP_ORIGIN = "http://localhost:5173"
+DEMO_MODE = "false"
+
+[env.development.triggers]
+crons = []

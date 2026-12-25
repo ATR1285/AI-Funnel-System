@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { generateValidated } from '../../../ai-core/src/index.ts'
 import { getAgentSystemPrompt } from '../prompts/registry.ts'
 import { resolveAgentThinkingProfile } from '../policies/thinking.ts'
+import { assertAgentPolicy, sanitizeUntrustedText } from '../policies/guardrails.ts'
 import type { AgentContext } from '../types.ts'
 
 export const followUpStrategyInputSchema = z.object({
@@ -31,7 +32,13 @@ export async function runFollowUpStrategyAgent(
   ctx: AgentContext,
   rawInput: FollowUpStrategyInput
 ): Promise<{ output: FollowUpStrategyOutput; validationStatus: 'validated' | 'fallback'; inputTokens: number; outputTokens: number }> {
+  assertAgentPolicy('follow-up-strategy', ctx)
   const input = followUpStrategyInputSchema.parse(rawInput)
+  const safeInput = {
+    ...input,
+    leadName: sanitizeUntrustedText(input.leadName, 160),
+    stage: sanitizeUntrustedText(input.stage, 200),
+  }
   const businessName = ctx.businessDna?.business_profile.business_name ?? 'our team'
 
   if (input.optedOut) {
@@ -61,40 +68,41 @@ export async function runFollowUpStrategyAgent(
     }
   }
 
-  const delayMinutes = input.hoursSinceLastReply < 1 ? 60 : input.attemptsSoFar === 0 ? 15 : 1440
+  const delayMinutes = safeInput.hoursSinceLastReply < 1 ? 60 : safeInput.attemptsSoFar === 0 ? 15 : 1440
 
+  let providerFailed = false
   if (ctx.provider && ctx.dnaApproved) {
     try {
       const res = await generateValidated(ctx.provider, {
         model: ctx.model,
         systemPrompt: getAgentSystemPrompt('follow-up-strategy'),
-        input: { ...input, businessName, delayMinutes, dna: ctx.businessDna ?? null },
+        input: { ...safeInput, businessName, delayMinutes, dna: ctx.businessDna ?? null },
         outputSchema: followUpStrategyOutputSchema,
         timeoutMs: 20000,
         maxRetries: 1,
         thinking: ctx.thinkingProfile ?? resolveAgentThinkingProfile('follow-up-strategy', ctx, input),
       })
       return {
-        output: { ...res.output, should_send: true, recommended_channel: input.channel },
+        output: res.output,
         validationStatus: 'validated',
         inputTokens: res.inputTokens ?? 0,
         outputTokens: res.outputTokens ?? 0,
       }
     } catch {
-      // Deterministic fallback
+      providerFailed = true
     }
   }
 
   return {
     output: {
       should_send: true,
-      recommended_channel: input.channel,
+      recommended_channel: safeInput.channel,
       delay_minutes: delayMinutes,
-      subject: input.channel === 'email' ? `Quick check-in from ${businessName}` : undefined,
-      message_body: `Hi ${input.leadName}, following up on your enquiry with ${businessName}. Would you like to share any questions or pick a time to connect?`,
+      subject: safeInput.channel === 'email' ? `Quick check-in from ${businessName}` : undefined,
+      message_body: `Hi ${safeInput.leadName}, following up on your enquiry with ${businessName}. Would you like to share any questions or pick a time to connect?`,
       confidence: 0.85,
     },
-    validationStatus: 'validated',
+    validationStatus: providerFailed ? 'fallback' : 'validated',
     inputTokens: 0,
     outputTokens: 0,
   }

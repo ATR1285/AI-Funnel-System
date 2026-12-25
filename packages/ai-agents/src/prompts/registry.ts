@@ -79,7 +79,7 @@ export const AGENT_REGISTRY: AgentRegistryEntry[] = [
     promptVersion: AGENT_PROMPTS['lead-scoring'].version,
     responsibility: 'Calculates explainable lead score, category, positive/risk signals, and next action.',
     allowedTools: ['read_lead_profile', 'read_conversation_history', 'read_scoring_rules'],
-    requiresApprovedDna: false,
+    requiresApprovedDna: true,
   },
   {
     name: 'conversation-assistant',

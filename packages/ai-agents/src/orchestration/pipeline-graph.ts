@@ -10,7 +10,26 @@ import { runBookingAssistantAgent, type BookingAssistantOutput } from '../agents
 import { runFollowUpStrategyAgent, type FollowUpStrategyOutput } from '../agents/follow-up-strategy.ts'
 import { runNoShowRecoveryAgent, type NoShowRecoveryInput, type NoShowRecoveryOutput } from '../agents/no-show-recovery.ts'
 import type { DnaLeadEvaluationResult, QualificationStatus, ScoreBreakdown } from '../../../ai-core/src/dna-qualification.ts'
+import {
+  canProceedToBooking,
+  canProceedToFollowUp,
+  shouldHandoverToHuman,
+  type BookingPolicyReasonCode,
+  type FollowUpPolicyReasonCode,
+  type HumanHandoverReasonCode,
+  type PolicyDecision,
+} from '../../../automations/src/index.ts'
 import type { AgentContext, AgentName, AgentTraceStep } from '../types.ts'
+
+export type PlatformBookingValidationStatus =
+  | 'available'
+  | 'slot_conflict'
+  | 'duplicate_request'
+  | 'manual_mode'
+  | 'calendar_api_failure'
+  | 'database_failure'
+  | 'timeout'
+  | 'invalid_config'
 
 export interface LeadPipelineInput {
   leadId?: string
@@ -28,15 +47,29 @@ export interface LeadPipelineInput {
   financingStatus?: string
   answers?: Record<string, unknown>
   latestMessage?: string
+  conversationHistory?: Array<{ sender_type: string; content: string }>
   channel?: 'web_form' | 'web_chat' | 'whatsapp' | 'instagram' | 'messenger' | 'email'
   bookingMode?: 'connected_calendar' | 'manual'
+  bookingConfigValid?: boolean
+  bookingValidationStatus?: PlatformBookingValidationStatus
   availableSlots?: string[]
   requestedSlot?: string
   timezone?: string
   optedOut?: boolean
+  suppressed?: boolean
+  channelConsent?: boolean
   hasConfirmedAppointment?: boolean
+  leadLifecycleStage?: string
   autoBookThreshold?: number
   messagesExchanged?: number
+  messagesSentLast24h?: number
+  maxMessagesPer24h?: number
+  currentHourUtc?: number
+  quietHoursStartUtc?: number
+  quietHoursEndUtc?: number
+  ignoreQuietHours?: boolean
+  workspaceAutomationEnabled?: boolean
+  attemptsSoFar?: number
   hoursSinceLastActivity?: number
   rules?: LeadQualificationInput['rules']
 }
@@ -58,7 +91,11 @@ export interface LeadPipelineResult {
   conversation?: ConversationAssistantOutput
   booking?: BookingAssistantOutput
   followUp?: FollowUpStrategyOutput
-  nextStep: 'booking' | 'follow_up' | 'human_handover' | 'opt_out_stop'
+  bookingEligibility?: PolicyDecision<BookingPolicyReasonCode>
+  bookingValidationStatus?: PlatformBookingValidationStatus
+  followUpEligibility?: PolicyDecision<FollowUpPolicyReasonCode>
+  handoverDecision?: PolicyDecision<HumanHandoverReasonCode>
+  nextStep: 'booking' | 'follow_up' | 'human_handover' | 'opt_out_stop' | 'disqualified_stop' | 'follow_up_blocked'
   trace: AgentTraceStep[]
   totalInputTokens: number
   totalOutputTokens: number
@@ -87,6 +124,12 @@ const LeadPipelineAnnotation = Annotation.Root({
   conversation: Annotation<ConversationAssistantOutput | undefined>,
   booking: Annotation<BookingAssistantOutput | undefined>,
   followUp: Annotation<FollowUpStrategyOutput | undefined>,
+  bookingEligibility: Annotation<PolicyDecision<BookingPolicyReasonCode> | undefined>,
+  bookingValidationStatus: Annotation<PlatformBookingValidationStatus | undefined>,
+  followUpEligibility: Annotation<PolicyDecision<FollowUpPolicyReasonCode> | undefined>,
+  handoverDecision: Annotation<PolicyDecision<HumanHandoverReasonCode> | undefined>,
+  conversationVisited: Annotation<boolean>,
+  bookingGateChecked: Annotation<boolean>,
   nextStep: Annotation<LeadPipelineResult['nextStep']>,
   totalInputTokens: Annotation<number>({
     reducer: (prev, next) => prev + next,
@@ -104,10 +147,30 @@ const LeadPipelineAnnotation = Annotation.Root({
 
 type PipelineState = typeof LeadPipelineAnnotation.State
 
+const VALID_QUAL_STATUSES = new Set<string>(['qualified', 'disqualified', 'needs_more_info', 'needs_human_review'])
+
+function resolvePolicyChannel(channel?: LeadPipelineInput['channel']): 'email' | 'whatsapp' | 'instagram' | 'messenger' | 'internal' {
+  if (channel === 'email' || channel === 'whatsapp' || channel === 'instagram' || channel === 'messenger') {
+    return channel
+  }
+  return 'whatsapp'
+}
+
 function buildLeadPipelineGraph() {
   return new StateGraph(LeadPipelineAnnotation)
     .addNode('policy_guard', (state: PipelineState) => {
-      assertAgentPolicy('lead-qualification', state.ctx, { optedOut: state.input.optedOut })
+      assertAgentPolicy('lead-qualification', state.ctx)
+      if (state.input.optedOut || state.input.suppressed) {
+        const reason = state.input.optedOut ? 'opted-out' : 'suppressed'
+        return {
+          nextStep: 'opt_out_stop' as const,
+          trace: [{
+            node: 'policy_guard',
+            status: 'completed' as const,
+            detail: `Blocked ${reason} contact in workspace ${state.ctx.workspaceId}`,
+          }],
+        }
+      }
       return {
         trace: [{
           node: 'policy_guard',
@@ -138,24 +201,46 @@ function buildLeadPipelineGraph() {
           minimum_confidence: 0.65,
         },
       }
-      const res = await runLeadQualificationAgent(withCalibratedThinking('lead-qualification', state.ctx, qualInput, 0), qualInput)
-      return {
-        qualification: res.output,
-        qualificationStatus: res.evaluation.qualification_status,
-        qualificationScore: res.evaluation.score,
-        scoreBreakdown: res.evaluation.score_breakdown,
-        qualificationReasons: res.evaluation.reasons,
-        missingInformation: res.evaluation.missing_information,
-        dnaVersion: res.evaluation.dna_version,
-        dnaEvaluation: res.evaluation,
-        totalInputTokens: res.inputTokens,
-        totalOutputTokens: res.outputTokens,
-        trace: [{
-          node: 'lead-qualification',
-          status: 'completed' as const,
-          detail: `${res.output.qualification_status} (score=${res.evaluation.score}, dna_v=${res.evaluation.dna_version}, confidence=${res.output.confidence})`,
-          durationMs: Math.max(1, Date.now() - nodeStart),
-        }],
+      try {
+        const res = await runLeadQualificationAgent(withCalibratedThinking('lead-qualification', state.ctx, qualInput, 0), qualInput)
+        const qualStatus = res.evaluation.qualification_status
+        const valid = VALID_QUAL_STATUSES.has(qualStatus)
+        return {
+          qualification: res.output,
+          qualificationStatus: valid ? qualStatus : undefined,
+          qualificationScore: res.evaluation.score,
+          scoreBreakdown: res.evaluation.score_breakdown,
+          qualificationReasons: res.evaluation.reasons,
+          missingInformation: res.evaluation.missing_information,
+          dnaVersion: res.evaluation.dna_version,
+          dnaEvaluation: res.evaluation,
+          nextStep: qualStatus === 'disqualified' ? ('disqualified_stop' as const) : state.nextStep,
+          handoverDecision: shouldHandoverToHuman({
+            qualificationStatus: qualStatus,
+            qualificationValid: valid,
+            requiresHuman: res.output.requires_human,
+          }),
+          totalInputTokens: res.inputTokens,
+          totalOutputTokens: res.outputTokens,
+          trace: [{
+            node: 'lead-qualification',
+            status: 'completed' as const,
+            detail: `${res.output.qualification_status} (score=${res.evaluation.score}, dna_v=${res.evaluation.dna_version}, confidence=${res.output.confidence})`,
+            durationMs: Math.max(1, Date.now() - nodeStart),
+          }],
+        }
+      } catch {
+        const handover = shouldHandoverToHuman({ qualificationValid: false, agentFailures: 1 })
+        return {
+          handoverDecision: handover,
+          nextStep: 'human_handover' as const,
+          trace: [{
+            node: 'lead-qualification',
+            status: 'skipped' as const,
+            detail: 'Qualification execution failed; routed to human handover',
+            durationMs: Math.max(1, Date.now() - nodeStart),
+          }],
+        }
       }
     })
     .addNode('lead_scoring', async (state: PipelineState) => {
@@ -180,11 +265,10 @@ function buildLeadPipelineGraph() {
         hasOptedIn: !state.input.optedOut,
         buyingSignals: state.qualification?.evidence ?? [],
         objections: [],
-        dnaEvaluation: state.dnaEvaluation,
       }
       const calibratedCtx = withCalibratedThinking('lead-scoring', state.ctx, scoreInput, 1)
       assertAgentPolicy('lead-scoring', calibratedCtx)
-      const res = await runLeadScoringAgent(calibratedCtx, scoreInput)
+      const res = await runLeadScoringAgent(calibratedCtx, scoreInput, state.dnaEvaluation)
       return {
         scoring: res.output,
         totalInputTokens: res.inputTokens,
@@ -197,13 +281,68 @@ function buildLeadPipelineGraph() {
         }],
       }
     })
+    .addNode('booking_eligibility_gate', (state: PipelineState) => {
+      const decision = canProceedToBooking({
+        qualificationStatus: state.qualificationStatus ?? state.qualification?.qualification_status,
+        score: state.scoring?.score ?? state.qualificationScore ?? 0,
+        autoBookThreshold: state.input.autoBookThreshold ?? 75,
+        requiresHuman: Boolean(state.qualification?.requires_human || state.conversation?.requires_human),
+        optedOut: Boolean(state.input.optedOut || state.conversation?.opt_out_detected),
+        suppressed: Boolean(state.input.suppressed),
+        channelConsent: state.input.channelConsent,
+        hasConfirmedAppointment: Boolean(state.input.hasConfirmedAppointment),
+        workspaceId: state.ctx.workspaceId,
+        dnaApproved: state.ctx.dnaApproved,
+        bookingConfigValid: state.input.bookingConfigValid,
+        leadLifecycleStage: state.input.leadLifecycleStage,
+      })
+      return {
+        bookingEligibility: decision,
+        bookingGateChecked: true,
+        ...(decision.reasonCode === 'OPTED_OUT' || decision.reasonCode === 'SUPPRESSED'
+          ? { nextStep: 'opt_out_stop' as const }
+          : decision.reasonCode === 'HUMAN_REVIEW_REQUIRED'
+            ? { nextStep: 'human_handover' as const }
+            : {}),
+        trace: [{
+          node: 'booking_eligibility_gate',
+          status: 'completed' as const,
+          detail: `allowed=${decision.allowed} (${decision.reasonCode})`,
+        }],
+      }
+    })
+    .addNode('platform_booking_validation', (state: PipelineState) => {
+      let validationStatus: PlatformBookingValidationStatus
+      if (state.input.bookingValidationStatus) {
+        validationStatus = state.input.bookingValidationStatus
+      } else if ((state.input.bookingMode ?? 'manual') === 'manual') {
+        validationStatus = 'manual_mode'
+      } else if (state.input.bookingConfigValid === false) {
+        validationStatus = 'invalid_config'
+      } else if ((state.input.availableSlots ?? []).length > 0) {
+        validationStatus = 'available'
+      } else {
+        validationStatus = 'manual_mode'
+      }
+      const handover = shouldHandoverToHuman({ bookingValidationStatus: validationStatus })
+      return {
+        bookingValidationStatus: validationStatus,
+        ...(handover.allowed ? { handoverDecision: handover } : {}),
+        trace: [{
+          node: 'platform_booking_validation',
+          status: 'completed' as const,
+          detail: `status=${validationStatus}`,
+        }],
+      }
+    })
     .addNode('conversation_assistant', async (state: PipelineState) => {
+      const history = Array.isArray(state.input.conversationHistory) ? state.input.conversationHistory : []
       const convoInput = {
         leadName: state.input.leadName,
         channel: state.input.channel ?? 'whatsapp',
         direction: 'inbound' as const,
         latestMessage: state.input.latestMessage || state.input.serviceInquiry || 'Hello',
-        history: [],
+        history,
         optedOut: Boolean(state.input.optedOut),
       }
       const calibratedCtx = withCalibratedThinking('conversation-assistant', state.ctx, convoInput, 2)
@@ -213,23 +352,26 @@ function buildLeadPipelineGraph() {
         ? 'opt_out_stop'
         : res.output.requires_human
           ? 'human_handover'
-          : 'follow_up'
+          : state.nextStep
       return {
         conversation: res.output,
+        conversationVisited: true,
         nextStep,
         totalInputTokens: res.inputTokens,
         totalOutputTokens: res.outputTokens,
         trace: [{
           node: 'conversation-assistant',
           status: 'completed' as const,
-          detail: `intent=${res.output.intent}, booking_intent=${res.output.booking_intent}, requires_human=${res.output.requires_human}`,
+          detail: `intent=${res.output.intent}, booking_intent=${res.output.booking_intent}, requires_human=${res.output.requires_human}, history_len=${history.length}`,
         }],
       }
     })
     .addNode('booking_assistant', async (state: PipelineState) => {
+      const effectiveMode =
+        state.bookingValidationStatus === 'manual_mode' ? ('manual' as const) : (state.input.bookingMode ?? ('manual' as const))
       const bookingInput = {
         leadName: state.input.leadName,
-        bookingMode: state.input.bookingMode ?? ('manual' as const),
+        bookingMode: effectiveMode,
         availableSlots: state.input.availableSlots ?? [],
         requestedSlot: state.input.requestedSlot,
         timezone: state.input.timezone ?? 'UTC',
@@ -245,7 +387,44 @@ function buildLeadPipelineGraph() {
         trace: [{
           node: 'booking-assistant',
           status: 'completed' as const,
-          detail: `action=${res.output.action}`,
+          detail: `action=${res.output.action} (status=${res.output.booking_status_to_set ?? 'none'})`,
+        }],
+      }
+    })
+    .addNode('follow_up_eligibility_gate', (state: PipelineState) => {
+      const decision = canProceedToFollowUp({
+        channel: resolvePolicyChannel(state.input.channel),
+        qualificationStatus: state.qualificationStatus ?? state.qualification?.qualification_status,
+        leadLifecycleStage: state.input.leadLifecycleStage,
+        requiresHuman: Boolean(state.qualification?.requires_human || state.conversation?.requires_human),
+        optedOut: Boolean(state.input.optedOut || state.conversation?.opt_out_detected),
+        suppressed: Boolean(state.input.suppressed),
+        hasConsent: state.input.channelConsent,
+        conversationStatus: state.conversation?.requires_human ? 'waiting_human' : 'open',
+        hasConfirmedAppointment: Boolean(state.input.hasConfirmedAppointment),
+        messagesSentLast24h: state.input.messagesSentLast24h,
+        maxMessagesPer24h: state.input.maxMessagesPer24h,
+        attemptsSoFar: state.input.attemptsSoFar ?? 0,
+        currentHourUtc: state.input.currentHourUtc,
+        quietHoursStartUtc: state.input.quietHoursStartUtc,
+        quietHoursEndUtc: state.input.quietHoursEndUtc,
+        ignoreQuietHours: state.input.ignoreQuietHours,
+        workspaceAutomationEnabled: state.input.workspaceAutomationEnabled,
+      })
+      const nextStep: LeadPipelineResult['nextStep'] = decision.allowed
+        ? state.nextStep
+        : decision.reasonCode === 'OPTED_OUT' || decision.reasonCode === 'SUPPRESSED'
+          ? 'opt_out_stop'
+          : decision.reasonCode === 'HUMAN_REVIEW_REQUIRED' || decision.reasonCode === 'HUMAN_HANDOVER_ACTIVE'
+            ? 'human_handover'
+            : 'follow_up_blocked'
+      return {
+        followUpEligibility: decision,
+        nextStep,
+        trace: [{
+          node: 'follow_up_eligibility_gate',
+          status: 'completed' as const,
+          detail: `allowed=${decision.allowed} (${decision.reasonCode})`,
         }],
       }
     })
@@ -258,7 +437,7 @@ function buildLeadPipelineGraph() {
         channel,
         optedOut: Boolean(state.input.optedOut),
         hasConfirmedAppointment: Boolean(state.input.hasConfirmedAppointment),
-        attemptsSoFar: 0,
+        attemptsSoFar: state.input.attemptsSoFar ?? 0,
       }
       const calibratedCtx = withCalibratedThinking('follow-up-strategy', state.ctx, followUpInput, 3)
       assertAgentPolicy('follow-up-strategy', calibratedCtx, { optedOut: state.input.optedOut })
@@ -275,48 +454,132 @@ function buildLeadPipelineGraph() {
         }],
       }
     })
+    .addNode('human_handover', (state: PipelineState) => {
+      const decision =
+        state.handoverDecision?.allowed
+          ? state.handoverDecision
+          : shouldHandoverToHuman({
+              qualificationStatus: state.qualificationStatus,
+              qualificationValid: Boolean(state.qualification),
+              requiresHuman: Boolean(state.qualification?.requires_human || state.conversation?.requires_human),
+              bookingValidationStatus: state.bookingValidationStatus,
+            })
+      return {
+        handoverDecision: decision,
+        nextStep: 'human_handover' as const,
+        trace: [{
+          node: 'human_handover',
+          status: 'completed' as const,
+          detail: `Escalated (${decision.reasonCode})`,
+        }],
+      }
+    })
     .addEdge(START, 'policy_guard')
-    .addEdge('policy_guard', 'lead_qualification')
-    .addEdge('lead_qualification', 'lead_scoring')
+    .addConditionalEdges(
+      'policy_guard',
+      (state: PipelineState) => (state.input.optedOut || state.input.suppressed ? END : 'lead_qualification'),
+      { lead_qualification: 'lead_qualification', [END]: END }
+    )
+    .addConditionalEdges(
+      'lead_qualification',
+      (state: PipelineState) => {
+        const status = state.qualificationStatus
+        if (!state.qualification || !status) return 'human_handover'
+        if (status === 'disqualified') return END
+        if (status === 'needs_human_review') return 'human_handover'
+        if (status === 'needs_more_info') return 'conversation_assistant'
+        return 'lead_scoring'
+      },
+      {
+        lead_scoring: 'lead_scoring',
+        conversation_assistant: 'conversation_assistant',
+        human_handover: 'human_handover',
+        [END]: END,
+      }
+    )
     .addConditionalEdges(
       'lead_scoring',
       (state: PipelineState) => {
         if (state.input.latestMessage) return 'conversation_assistant'
-        const threshold = state.input.autoBookThreshold ?? 75
-        if (state.qualification?.classification === 'qualified' && (state.scoring?.score ?? 0) >= threshold) {
-          return 'booking_assistant'
-        }
-        return 'follow_up_strategy'
+        return 'booking_eligibility_gate'
       },
       {
         conversation_assistant: 'conversation_assistant',
+        booking_eligibility_gate: 'booking_eligibility_gate',
+      }
+    )
+    .addConditionalEdges(
+      'booking_eligibility_gate',
+      (state: PipelineState) => {
+        const decision = state.bookingEligibility
+        if (decision?.allowed) return 'platform_booking_validation'
+        if (decision?.reasonCode === 'OPTED_OUT' || decision?.reasonCode === 'SUPPRESSED') return END
+        if (decision?.reasonCode === 'HUMAN_REVIEW_REQUIRED') return 'human_handover'
+        if (!state.conversationVisited && state.input.latestMessage) return 'conversation_assistant'
+        return 'follow_up_eligibility_gate'
+      },
+      {
+        platform_booking_validation: 'platform_booking_validation',
+        conversation_assistant: 'conversation_assistant',
+        follow_up_eligibility_gate: 'follow_up_eligibility_gate',
+        human_handover: 'human_handover',
+        [END]: END,
+      }
+    )
+    .addConditionalEdges(
+      'platform_booking_validation',
+      (state: PipelineState) => {
+        const v = state.bookingValidationStatus
+        if (v === 'available' || v === 'manual_mode') return 'booking_assistant'
+        if (v === 'slot_conflict' || v === 'duplicate_request') {
+          return state.conversationVisited ? 'human_handover' : 'conversation_assistant'
+        }
+        return 'human_handover'
+      },
+      {
         booking_assistant: 'booking_assistant',
-        follow_up_strategy: 'follow_up_strategy',
+        conversation_assistant: 'conversation_assistant',
+        human_handover: 'human_handover',
       }
     )
     .addConditionalEdges(
       'conversation_assistant',
       (state: PipelineState) => {
-        if (state.conversation?.opt_out_detected || state.conversation?.requires_human) {
-          return END
+        if (state.conversation?.opt_out_detected) return END
+        if (state.conversation?.requires_human) return 'human_handover'
+        if (state.conversation?.booking_intent && !state.bookingGateChecked) {
+          return 'booking_eligibility_gate'
         }
-        const threshold = state.input.autoBookThreshold ?? 75
-        if (
-          state.conversation?.booking_intent ||
-          (state.qualification?.classification === 'qualified' && (state.scoring?.score ?? 0) >= threshold)
-        ) {
-          return 'booking_assistant'
-        }
-        return 'follow_up_strategy'
+        return 'follow_up_eligibility_gate'
       },
       {
-        booking_assistant: 'booking_assistant',
+        booking_eligibility_gate: 'booking_eligibility_gate',
+        follow_up_eligibility_gate: 'follow_up_eligibility_gate',
+        human_handover: 'human_handover',
+        [END]: END,
+      }
+    )
+    .addConditionalEdges(
+      'follow_up_eligibility_gate',
+      (state: PipelineState) => {
+        if (state.followUpEligibility?.allowed) return 'follow_up_strategy'
+        if (
+          state.followUpEligibility?.reasonCode === 'HUMAN_REVIEW_REQUIRED' ||
+          state.followUpEligibility?.reasonCode === 'HUMAN_HANDOVER_ACTIVE'
+        ) {
+          return 'human_handover'
+        }
+        return END
+      },
+      {
         follow_up_strategy: 'follow_up_strategy',
+        human_handover: 'human_handover',
         [END]: END,
       }
     )
     .addEdge('booking_assistant', END)
     .addEdge('follow_up_strategy', END)
+    .addEdge('human_handover', END)
     .compile()
 }
 
@@ -536,6 +799,12 @@ export async function runLeadPipelineGraph(
     conversation: undefined,
     booking: undefined,
     followUp: undefined,
+    bookingEligibility: undefined,
+    bookingValidationStatus: undefined,
+    followUpEligibility: undefined,
+    handoverDecision: undefined,
+    conversationVisited: false,
+    bookingGateChecked: false,
     nextStep: 'follow_up',
     totalInputTokens: 0,
     totalOutputTokens: 0,
@@ -558,6 +827,10 @@ export async function runLeadPipelineGraph(
     conversation: finalState.conversation,
     booking: finalState.booking,
     followUp: finalState.followUp,
+    bookingEligibility: finalState.bookingEligibility,
+    bookingValidationStatus: finalState.bookingValidationStatus,
+    followUpEligibility: finalState.followUpEligibility,
+    handoverDecision: finalState.handoverDecision,
     nextStep: finalState.nextStep,
     trace: finalState.trace,
     totalInputTokens: finalState.totalInputTokens,

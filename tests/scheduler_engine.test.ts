@@ -326,6 +326,7 @@ test('Dispatcher: atomic claim, retryable vs permanent failures, max attempts, m
     // Run 1: in_app succeeds, missing Resend creds fails permanently, unknown action type fails permanently
     const res1 = await dispatchDueActions({
       DEMO_MODE: 'false',
+      ENABLE_BACKGROUND_DISPATCH: 'true',
       SUPABASE_URL: 'https://example.supabase.co',
       SUPABASE_ANON_KEY: 'anon',
       SUPABASE_SERVICE_ROLE_KEY: 'service-role',
@@ -350,6 +351,7 @@ test('Dispatcher: atomic claim, retryable vs permanent failures, max attempts, m
       { cron: '*/1 * * * *', scheduledTime: Date.now() },
       {
         DEMO_MODE: 'false',
+        ENABLE_BACKGROUND_DISPATCH: 'true',
         SUPABASE_URL: 'https://example.supabase.co',
         SUPABASE_ANON_KEY: 'anon',
         SUPABASE_SERVICE_ROLE_KEY: 'service-role',

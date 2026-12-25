@@ -5,6 +5,7 @@ import { executeAgent, sanitizeUntrustedText } from '../packages/ai-agents/src/i
 import { evaluateAutomationPolicy, computeRetryBackoffMinutes } from '../packages/automations/src/index.ts'
 import { sendMetaWhatsAppMessage, syncLeadToAllConfiguredCRMs } from '../worker/src/integrations.ts'
 import type { AIProvider, GenerateRequest, GenerateResult } from '../packages/ai-core/src/index.ts'
+import { makeAgentContext } from './helpers/agent-context.ts'
 
 const demoEnv = { DEMO_MODE: 'true' }
 const prestigeHeaders = { Authorization: 'Bearer buildicy-session-client-token', 'Content-Type': 'application/json' }
@@ -23,7 +24,13 @@ test('AI Agents: 4 industries, prompt injection defense, malformed AI fallback, 
     { ws: 'ws-edu', name: 'Vanguard Edu', industry: 'Education Consulting', minBudget: 3000, budget: 5000 },
     { ws: 'ws-saas', name: 'MetricFlow', industry: 'B2B SaaS', minBudget: 10000, budget: 18000 },
   ]) {
-    const res = await executeAgent('lead-qualification', { workspaceId: ind.ws, model: 'gpt-4o-mini', dnaApproved: true }, {
+    const res = await executeAgent('lead-qualification', makeAgentContext(ind.ws, {
+      dnaOverrides: {
+        business_profile: { business_name: ind.name, industry: ind.industry },
+        services_and_products: { offerings: [ind.industry], minimum_budget: ind.minBudget },
+        target_customer: { target_locations: [], disqualified_profiles: '' },
+      },
+    }), {
       leadName: 'Prospect',
       serviceInquiry: `Enquiry for ${ind.industry}`,
       budgetNumeric: ind.budget,
@@ -41,12 +48,20 @@ test('AI Agents: 4 industries, prompt injection defense, malformed AI fallback, 
     async generate<T>(req: GenerateRequest<T>): Promise<GenerateResult<T>> {
       return {
         output: req.outputSchema.parse({
-          classification: 'qualified',
+          qualification_status: 'qualified',
+          score: 88,
+          score_breakdown: {
+            budget_fit: 25,
+            service_fit: 20,
+            location_fit: 12,
+            timeline_fit: 15,
+            intent_signals: 10,
+            completeness: 6,
+          },
           confidence: 0.91,
-          extracted_fields: { budget: 30000 },
+          reasons: ['Confirmed $30k budget'],
           missing_information: [],
-          evidence: ['Confirmed $30k budget'],
-          requires_human: false,
+          reasoning_summary: 'Confirmed $30k enterprise budget within 14-day timeline.',
         }),
         provider: 'mock-openai',
         model: req.model,
@@ -56,7 +71,10 @@ test('AI Agents: 4 industries, prompt injection defense, malformed AI fallback, 
       }
     },
   }
-  const liveExec = await executeAgent('lead-qualification', { workspaceId: 'ws-saas', model: 'gpt-4o-mini', provider: mockLiveProvider, dnaApproved: true }, {
+  const liveExec = await executeAgent('lead-qualification', makeAgentContext('ws-saas', {
+    provider: mockLiveProvider,
+    dnaOverrides: { services_and_products: { minimum_budget: 10000 } },
+  }), {
     leadName: 'Live Mock Prospect',
     serviceInquiry: 'Enterprise plan',
     budgetNumeric: 30000,
@@ -73,7 +91,10 @@ test('AI Agents: 4 industries, prompt injection defense, malformed AI fallback, 
       throw new Error('Model timeout')
     },
   }
-  const fallbackExec = await executeAgent('lead-qualification', { workspaceId: 'ws-saas', model: 'gpt-4o-mini', provider: failingProvider, dnaApproved: true }, {
+  const fallbackExec = await executeAgent('lead-qualification', makeAgentContext('ws-saas', {
+    provider: failingProvider,
+    dnaOverrides: { services_and_products: { minimum_budget: 10000 } },
+  }), {
     leadName: 'Timeout Prospect',
     serviceInquiry: 'Need help',
   })

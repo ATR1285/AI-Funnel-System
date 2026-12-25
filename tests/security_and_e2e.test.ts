@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import app from '../worker/src/app.ts'
+import app, { localEnv } from '../worker/src/app.ts'
+import { APP_ENV_DEFAULTS, resolveRuntimeEnv } from '../worker/src/supabase.ts'
 
 const demoEnv = { DEMO_MODE: 'true', APP_ORIGIN: 'http://localhost:5173' }
 const adminHeaders = { Authorization: 'Bearer buildicy-session-admin-token', 'Content-Type': 'application/json' }
@@ -186,4 +187,99 @@ test('E2E Scenario: Prestige Luxury Realty complete DFY lifecycle', async () => 
   assert.equal(clientCrList.status, 200)
   const updatedCr = (await clientCrList.json() as { data: Array<{ id: string; status: string }> }).data.find(c => c.id === crId)
   assert.equal(updatedCr?.status, 'completed')
+})
+
+test('Environment precedence: request env > process.env > application defaults (Node.js and Cloudflare Worker compatible)', async () => {
+  const prevDemo = process.env.DEMO_MODE
+  const prevOrigin = process.env.APP_ORIGIN
+  const prevSupaUrl = process.env.SUPABASE_URL
+  const prevSupaKey = process.env.SUPABASE_ANON_KEY
+
+  try {
+    // 1. Application defaults when omitted from both request env and process.env
+    delete process.env.DEMO_MODE
+    delete process.env.APP_ORIGIN
+    delete process.env.SUPABASE_URL
+    delete process.env.SUPABASE_ANON_KEY
+
+    const defaultOnly = localEnv({})
+    assert.equal(defaultOnly.APP_ORIGIN, APP_ENV_DEFAULTS.APP_ORIGIN)
+    assert.equal(defaultOnly.DEMO_MODE, undefined)
+
+    const defaultHealth = await app.request('/api/v1/health', {}, {})
+    assert.equal(defaultHealth.status, 200)
+    const defaultHealthBody = (await defaultHealth.json()) as { mode: string; persistence: string }
+    assert.equal(defaultHealthBody.mode, 'demo')
+    assert.equal(defaultHealthBody.persistence, 'local-demo-memory')
+
+    // Request env omits DEMO_MODE while supplying Supabase credentials -> live mode
+    const omittedDemoLiveHealth = await app.request(
+      '/api/v1/health',
+      {},
+      { SUPABASE_URL: 'https://example.supabase.co', SUPABASE_ANON_KEY: 'anon-key' }
+    )
+    assert.equal(omittedDemoLiveHealth.status, 200)
+    const omittedDemoLiveBody = (await omittedDemoLiveHealth.json()) as { mode: string; persistence: string }
+    assert.equal(omittedDemoLiveBody.mode, 'live')
+    assert.equal(omittedDemoLiveBody.persistence, 'supabase')
+
+    // 2. process.env overrides application defaults when omitted (or undefined) in request env
+    process.env.DEMO_MODE = 'true'
+    process.env.APP_ORIGIN = 'https://process-env.example.com'
+
+    const fromProcess = localEnv({ DEMO_MODE: undefined, APP_ORIGIN: undefined })
+    assert.equal(fromProcess.DEMO_MODE, 'true')
+    assert.equal(fromProcess.APP_ORIGIN, 'https://process-env.example.com')
+
+    const omittedDemoHealth = await app.request(
+      '/api/v1/health',
+      {},
+      { SUPABASE_URL: 'https://example.supabase.co', SUPABASE_ANON_KEY: 'anon-key' }
+    )
+    assert.equal(omittedDemoHealth.status, 200)
+    const omittedDemoBody = (await omittedDemoHealth.json()) as { mode: string; persistence: string }
+    assert.equal(omittedDemoBody.mode, 'demo')
+    assert.equal(omittedDemoBody.persistence, 'local-demo-memory')
+
+    // 3. Request env overrides process.env
+    const fromRequest = localEnv({ DEMO_MODE: 'false', APP_ORIGIN: 'https://request-env.example.com' })
+    assert.equal(fromRequest.DEMO_MODE, 'false')
+    assert.equal(fromRequest.APP_ORIGIN, 'https://request-env.example.com')
+
+    const liveHealth = await app.request(
+      '/api/v1/health',
+      {},
+      {
+        DEMO_MODE: 'false',
+        APP_ORIGIN: 'https://request-env.example.com',
+        SUPABASE_URL: 'https://example.supabase.co',
+        SUPABASE_ANON_KEY: 'anon-key',
+      }
+    )
+    assert.equal(liveHealth.status, 200)
+    const liveHealthBody = (await liveHealth.json()) as { mode: string; persistence: string }
+    assert.equal(liveHealthBody.mode, 'live')
+    assert.equal(liveHealthBody.persistence, 'supabase')
+
+    // 4. Cloudflare Worker compatibility: null processEnv (simulating missing global process) still applies request > defaults
+    const cfWorkerReq = resolveRuntimeEnv<{ DEMO_MODE?: string; APP_ORIGIN?: string }>(
+      { DEMO_MODE: 'false', APP_ORIGIN: 'https://worker.example.com' },
+      null
+    )
+    assert.equal(cfWorkerReq.DEMO_MODE, 'false')
+    assert.equal(cfWorkerReq.APP_ORIGIN, 'https://worker.example.com')
+
+    const cfWorkerDefaults = resolveRuntimeEnv<{ DEMO_MODE?: string; APP_ORIGIN?: string }>({}, null)
+    assert.equal(cfWorkerDefaults.APP_ORIGIN, APP_ENV_DEFAULTS.APP_ORIGIN)
+    assert.equal(cfWorkerDefaults.DEMO_MODE, undefined)
+  } finally {
+    if (prevDemo === undefined) delete process.env.DEMO_MODE
+    else process.env.DEMO_MODE = prevDemo
+    if (prevOrigin === undefined) delete process.env.APP_ORIGIN
+    else process.env.APP_ORIGIN = prevOrigin
+    if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL
+    else process.env.SUPABASE_URL = prevSupaUrl
+    if (prevSupaKey === undefined) delete process.env.SUPABASE_ANON_KEY
+    else process.env.SUPABASE_ANON_KEY = prevSupaKey
+  }
 })

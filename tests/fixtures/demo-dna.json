@@ -1,0 +1,56 @@
+{
+  "business_profile": {
+    "business_name": "Harborline Luxury Realty",
+    "industry": "Luxury Real Estate",
+    "location": "Miami, FL",
+    "business_hours": "Mon-Sat, 9:00 AM - 7:00 PM",
+    "timezone": "America/New_York",
+    "brand_tone": "Executive, discreet, consultative"
+  },
+  "services_and_products": {
+    "offerings": [
+      "Waterfront Luxury Villas",
+      "Beachfront Estates",
+      "Private Relocation Advisory"
+    ],
+    "minimum_budget": 1000000,
+    "currency": "USD",
+    "pricing_notes": "Private portfolio starts at $1,000,000 USD."
+  },
+  "website_extraction": {
+    "website_url": "https://harborline.example.com",
+    "extracted_summary": "Advisory brokerage specializing in Miami waterfront villas and beachfront estates.",
+    "extraction_status": "verified"
+  },
+  "documents": [],
+  "target_customer": {
+    "ideal_customer_profile": "Qualified cash or pre-approved buyers seeking waterfront luxury residences in South Florida.",
+    "target_locations": [
+      "Miami",
+      "Miami Beach",
+      "Coral Gables"
+    ],
+    "disqualified_profiles": "Short-term vacation rentals, sub-$1M inquiries, unverified wholesale brokers"
+  },
+  "business_rules_and_restrictions": {
+    "qualification_rules": [
+      "Minimum budget $1,000,000",
+      "Target timeline within 3 months"
+    ],
+    "ai_restrictions": [
+      "Never fabricate property availability or off-market pricing",
+      "Never promise mortgage approval"
+    ],
+    "handover_triggers": [
+      "Buyer requests bespoke legal or escrow terms",
+      "Lead explicitly requests a human advisor"
+    ]
+  },
+  "required_integrations": {
+    "whatsapp": true,
+    "meta_ads": true,
+    "calendar_provider": "Calendly / Google Calendar",
+    "booking_url": "https://cal.example.com/harborline-private-viewing",
+    "crm_provider": "HubSpot"
+  }
+}

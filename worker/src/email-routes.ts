@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import { executeAgent } from '../../packages/ai-agents/src/index.ts'
+import { runLeadPipelineGraph } from '../../packages/ai-agents/src/index.ts'
 import { type MemoryDnaProfileRecord, type MemoryDnaVersionRecord, resolveApprovedBusinessDnaSnapshot } from './dna-snapshot.ts'
 import {
   addEmailSuppression,
@@ -353,6 +353,7 @@ export function createEmailRoutes<TEnv extends EmailChannelEnv>(deps: EmailRoute
       let leadId: string | null = null
       let leadName = payload.from_name || fromEmail.split('@')[0]
       let conversationStatus = 'open'
+      let resolvedLeadRecord: Record<string, any> | undefined
 
       if (!configured(env)) {
         let lead = deps.memoryLeads.find(
@@ -390,16 +391,18 @@ export function createEmailRoutes<TEnv extends EmailChannelEnv>(deps: EmailRoute
           leadId = lead.id
           leadName = lead.name
         }
+        resolvedLeadRecord = lead
       } else {
-        const existingLeads = await supabaseServiceRequest<Array<{ id: string; name: string }>>(
+        const existingLeads = await supabaseServiceRequest<Array<Record<string, any>>>(
           env,
-          `/rest/v1/leads?select=id,name&workspace_id=eq.${encodeURIComponent(workspaceId)}&email_normalized=eq.${encodeURIComponent(fromEmail)}&limit=1`
+          `/rest/v1/leads?select=id,name,opt_out,stage,communication_preferences&workspace_id=eq.${encodeURIComponent(workspaceId)}&email_normalized=eq.${encodeURIComponent(fromEmail)}&limit=1`
         ).catch(() => [])
         if (existingLeads[0]) {
-          leadId = existingLeads[0].id
-          leadName = existingLeads[0].name
+          leadId = String(existingLeads[0].id)
+          leadName = String(existingLeads[0].name || leadName)
+          resolvedLeadRecord = existingLeads[0]
         } else {
-          const createdLead = await supabaseServiceRequest<Array<{ id: string; name: string }>>(env, '/rest/v1/leads', {
+          const createdLead = await supabaseServiceRequest<Array<Record<string, any>>>(env, '/rest/v1/leads', {
             method: 'POST',
             headers: { Prefer: 'return=representation' },
             body: JSON.stringify({
@@ -411,7 +414,8 @@ export function createEmailRoutes<TEnv extends EmailChannelEnv>(deps: EmailRoute
               communication_preferences: { email_consent: true, service: payload.subject },
             }),
           })
-          leadId = createdLead[0]?.id ?? null
+          leadId = createdLead[0]?.id ? String(createdLead[0].id) : null
+          resolvedLeadRecord = createdLead[0]
           if (leadId && deps.autoQualifyLead) {
             await deps.autoQualifyLead(env, workspaceId, {
               leadId,
@@ -500,41 +504,84 @@ export function createEmailRoutes<TEnv extends EmailChannelEnv>(deps: EmailRoute
         payload: { channel: 'email', from_email: fromEmail, subject: payload.subject, thread_id: threadId },
       }).catch(() => {})
 
-      // AI Agent understanding & optional auto-reply (respecting Business DNA & human handover)
+      // AI Orchestration via central LangGraph pipeline (respecting Business DNA, opt-out, suppression, & human handover)
       const cfg = await getEmailChannelConfig(env, workspaceId)
-      let aiReplyResult: { replied: boolean; draft_reply?: string } = { replied: false }
-      if (cfg.auto_reply_enabled && conversationStatus !== 'waiting_human') {
-        const dna = await resolveApprovedBusinessDnaSnapshot({
-          env,
-          workspaceId,
-          memoryBusinessDna: deps.memoryDna,
-          memoryBusinessDnaVersions: deps.memoryDnaVersions,
-        }).catch(() => ({ ok: false as const, dna: undefined, version: null }))
+      const leadPrefs = (resolvedLeadRecord?.communication_preferences ?? {}) as Record<string, unknown>
+      const isOptedOut = Boolean(resolvedLeadRecord?.opt_out === true || leadPrefs.opted_out === true)
+      const isSuppressed = !configured(env)
+        ? memoryEmailSuppressions.some((s) => s.workspace_id === workspaceId && s.email_normalized === fromEmail)
+        : (await supabaseServiceRequest<Array<{ id: string }>>(
+            env,
+            `/rest/v1/email_suppressions?select=id&workspace_id=eq.${encodeURIComponent(workspaceId)}&email_normalized=eq.${encodeURIComponent(fromEmail)}&limit=1`
+          ).catch(() => [])).length > 0
+      const emailConsent =
+        typeof leadPrefs.email_consent === 'boolean'
+          ? leadPrefs.email_consent
+          : typeof resolvedLeadRecord?.consent === 'boolean'
+            ? resolvedLeadRecord.consent
+            : undefined
 
-        if (dna.ok && dna.dna) {
-          const agentRun = await executeAgent(
-            'conversation-assistant',
-            {
-              workspaceId,
-              model: 'gpt-4o-mini',
-              businessDna: dna.dna,
-              dnaApproved: true,
-              dnaVersion: dna.version ?? 1,
-              dnaWorkspaceId: workspaceId,
-            },
-            {
-              leadName,
-              latestMessage: `${payload.subject}: ${payload.text}`,
-              channel: 'email',
-              direction: 'inbound',
+      let aiReplyResult: {
+        replied: boolean
+        draft_reply?: string
+        next_step?: string
+        blocked_reason?: string
+        error?: string
+      } = { replied: false }
+
+      if (cfg.auto_reply_enabled && conversationStatus !== 'waiting_human') {
+        if (isOptedOut || isSuppressed) {
+          aiReplyResult = {
+            replied: false,
+            next_step: 'opt_out_stop',
+            blocked_reason: isOptedOut ? 'OPTED_OUT' : 'SUPPRESSED',
+          }
+        } else {
+          const dna = await resolveApprovedBusinessDnaSnapshot({
+            env,
+            workspaceId,
+            memoryBusinessDna: deps.memoryDna,
+            memoryBusinessDnaVersions: deps.memoryDnaVersions,
+          }).catch(() => ({ ok: false as const, dna: undefined, version: null }))
+
+          if (dna.ok && dna.dna) {
+            const pipelineRun = await runLeadPipelineGraph(
+              {
+                workspaceId,
+                model: 'gpt-4o-mini',
+                businessDna: dna.dna,
+                dnaApproved: true,
+                dnaVersion: dna.version ?? 1,
+                dnaWorkspaceId: workspaceId,
+                dnaStatus: 'approved',
+              },
+              {
+                leadId: leadId ?? undefined,
+                leadName,
+                email: fromEmail,
+                serviceInquiry: `${payload.subject}: ${payload.text.slice(0, 400)}`,
+                latestMessage: `${payload.subject}: ${payload.text}`,
+                channel: 'email',
+                optedOut: isOptedOut,
+                suppressed: isSuppressed,
+                channelConsent: emailConsent,
+                leadLifecycleStage: typeof resolvedLeadRecord?.stage === 'string' ? resolvedLeadRecord.stage : undefined,
+              }
+            ).catch((err) => {
+              logEvent('warn', 'email_ai_pipeline_failed', { workspaceId, error: err })
+              return null
+            })
+
+            if (!pipelineRun) {
+              aiReplyResult = { replied: false, error: 'orchestration_failed' }
+            } else {
+              const replyText = pipelineRun.conversation?.reply_text
+              aiReplyResult = {
+                replied: Boolean(replyText),
+                ...(replyText ? { draft_reply: replyText } : {}),
+                next_step: pipelineRun.nextStep,
+              }
             }
-          ).catch((err) => {
-            logEvent('warn', 'email_ai_assistant_failed', { workspaceId, error: err })
-            return null
-          })
-          const replyText = (agentRun?.output as { reply?: string } | undefined)?.reply
-          if (replyText) {
-            aiReplyResult = { replied: true, draft_reply: replyText }
           }
         }
       }

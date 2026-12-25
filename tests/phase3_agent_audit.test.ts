@@ -4,6 +4,7 @@ import app from '../worker/src/app.ts'
 import {
   executeAgent,
   getAgentRegistry,
+  leadScoringInputSchema,
   runLeadPipelineGraph,
   runOnboardingPipelineGraph,
   runRecoveryPipelineGraph,
@@ -71,6 +72,29 @@ test('Phase 3 Audit — Registry inventory: 8 agents registered (AI Receptionist
   assert.ok(names.includes('booking-assistant'))
   assert.ok(names.includes('no-show-recovery'))
   assert.equal((names as string[]).includes('ai-receptionist'), false)
+  assert.equal(getAgentRegistry().find(a => a.name === 'lead-scoring')?.requiresApprovedDna, true)
+})
+
+test('Lead scoring rejects caller-supplied evaluation and uses supported engagement signals', async () => {
+  const parsed = leadScoringInputSchema.parse({
+    leadName: 'Marcus',
+    dnaEvaluation: { score: 100, qualification_status: 'qualified' },
+    messagesExchanged: 3,
+    sourceQualityScore: 9,
+    hoursSinceLastActivity: 200,
+    hasOptedIn: false,
+    buyingSignals: ['Requested a property tour'],
+    objections: ['Needs financing details'],
+  })
+  assert.equal('dnaEvaluation' in parsed, false)
+
+  const result = await executeAgent('lead-scoring', baseCtx, parsed)
+  assert.ok(result.output.positive_signals.includes('Requested a property tour'))
+  assert.ok(result.output.positive_signals.includes('Multiple messages exchanged'))
+  assert.ok(result.output.positive_signals.includes('High-quality lead source'))
+  assert.ok(result.output.risk_signals.includes('Needs financing details'))
+  assert.ok(result.output.risk_signals.includes('No recorded opt-in'))
+  assert.ok(result.output.risk_signals.includes('No activity for at least seven days'))
 })
 
 test('Phase 3 Audit — Individual execution of all 8 registered agents (deterministic mode)', async () => {
@@ -273,8 +297,9 @@ test('Phase 3 Audit — Orchestration Scenarios A-D & Guardrails (qualified, dis
     latestMessage: 'I want to speak to a human advisor immediately',
   })
   assert.equal(scenD.nextStep, 'human_handover')
-  assert.equal(scenD.conversation?.requires_human, true)
+  assert.equal(scenD.handoverDecision?.allowed, true)
   assert.equal(scenD.booking, undefined)
+  assert.equal(scenD.followUp, undefined)
 
   // Onboarding & Recovery pipelines
   const onb = await runOnboardingPipelineGraph(baseCtx, { businessName: 'Kovai Prime Homes' })
@@ -313,7 +338,7 @@ test('Phase 3 Audit — API Execution Persistence & Workspace Isolation', async 
   const apexExecs = (await listApex.json() as { data: Array<{ id: string }> }).data
   assert.equal(apexExecs.some(e => e.id === exec.id), false)
 
-  // Audit finding: POST /ai-agents/pipeline/run does NOT persist executions to /ai-agents/executions
+  // Fixed behavior: POST /ai-agents/pipeline/run now persists to /ai-agents/executions
   const beforeCount = prestigeExecs.length
   const pipeRes = await app.request('/api/v1/ai-agents/pipeline/run', {
     method: 'POST',
@@ -325,13 +350,16 @@ test('Phase 3 Audit — API Execution Persistence & Workspace Isolation', async 
     }),
   }, demoEnv)
   assert.equal(pipeRes.status, 201)
+  const pipeBody = await pipeRes.json() as { data: { executionId?: string } }
+  assert.ok(pipeBody.data.executionId, 'Pipeline run must return executionId')
   const afterList = await app.request('/api/v1/ai-agents/executions', { headers: clientHeaders }, demoEnv)
-  const afterExecs = (await afterList.json() as { data: Array<{ id: string }> }).data
-  assert.equal(afterExecs.length, beforeCount, 'Audit confirmed: /ai-agents/pipeline/run does not persist to ai_agent_executions')
+  const afterExecs = (await afterList.json() as { data: Array<{ id: string; agentName: string }> }).data
+  assert.equal(afterExecs.length, beforeCount + 1, 'Pipeline run must persist execution record to ai_agent_executions')
+  assert.ok(afterExecs.some(e => e.id === pipeBody.data.executionId && e.agentName === 'pipeline:lead'))
 })
 
 test('Phase 3 Audit — Unqualified Lead with Booking Intent & Pending DNA Snapshot Behavior', async () => {
-  // Audit finding: unqualified lead with booking_intent=true still routes to booking_assistant in pipeline-graph.ts:263-266
+  // Fixed behavior: unqualified lead with booking_intent=true is stopped at Qualification Gate before scoring or booking
   const unqualBooking = await runLeadPipelineGraph(baseCtx, {
     leadName: 'LowBudgetBooker',
     serviceInquiry: 'Looking for $200k condo',
@@ -342,9 +370,9 @@ test('Phase 3 Audit — Unqualified Lead with Booking Intent & Pending DNA Snaps
     requestedSlot: 'Sunday 10am',
   })
   assert.equal(unqualBooking.qualification?.classification, 'unqualified')
-  assert.equal(unqualBooking.conversation?.booking_intent, true)
-  assert.equal(unqualBooking.nextStep, 'booking')
-  assert.ok(unqualBooking.booking, 'Audit confirmed: unqualified lead with booking_intent reaches booking_assistant')
+  assert.equal(unqualBooking.scoring, undefined)
+  assert.equal(unqualBooking.booking, undefined)
+  assert.equal(unqualBooking.nextStep, 'disqualified_stop')
 
   // Phase 3.1 fixed behavior: pending DNA edit continues using last approved v1 snapshot
   const submitRes = await app.request('/api/v1/business-dna', {

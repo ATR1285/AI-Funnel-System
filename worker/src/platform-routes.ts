@@ -23,6 +23,7 @@ import {
 import type { AIProviderEnv, ThinkingEffort } from '../../packages/ai-core/src/index.ts'
 import {
   AUTOMATION_REGISTRY,
+  canProceedToFollowUp,
   evaluateAutomationPolicy,
 } from '../../packages/automations/src/index.ts'
 import { maybeCreateAIProvider } from './ai-provider.ts'
@@ -94,6 +95,8 @@ export type VisitorSessionItem = {
   created_at: string
 }
 
+export const memorySuppressions: Array<{ workspace_id: string; channel: string; contact_identifier: string; reason: string; suppressed_at: string }> = []
+
 export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRouteDeps<TEnv>) {
   const router = new Hono<{ Bindings: TEnv }>()
 
@@ -144,7 +147,6 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
     },
   ]
   const memoryVisitorSessions: VisitorSessionItem[] = []
-  const memorySuppressions: Array<{ workspace_id: string; channel: string; contact_identifier: string; reason: string; suppressed_at: string }> = []
 
   // ----------------------------------------------------------------------------
   // 1. Independent AI Agents Engine Registry, Execution & Observability
@@ -222,10 +224,162 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
     }
   }
 
+  async function loadScopedConversationHistory(
+    env: TEnv & AIProviderEnv,
+    actor: { workspaceId: string; accessToken: string },
+    leadId: string,
+    requestedConversationId?: string,
+  ): Promise<{ conversationId: string; history: Array<{ sender_type: string; content: string }> } | null> {
+    const conversationFilter = requestedConversationId
+      ? `id=eq.${encodeURIComponent(requestedConversationId)}&`
+      : ''
+    const orderLimit = requestedConversationId ? '&limit=1' : '&order=updated_at.desc&limit=1'
+    const conversations = await supabaseRequest<Array<{
+      id: string
+      lead_id: string
+      workspace_id: string
+    }>>(
+      env,
+      actor.accessToken,
+      `/rest/v1/conversations?select=id,lead_id,workspace_id&${conversationFilter}lead_id=eq.${encodeURIComponent(leadId)}&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}${orderLimit}`,
+    )
+    const conversation = conversations[0]
+    if (
+      !conversation ||
+      conversation.id !== (requestedConversationId ?? conversation.id) ||
+      conversation.lead_id !== leadId ||
+      conversation.workspace_id !== actor.workspaceId
+    ) {
+      return null
+    }
+
+    const rows = await supabaseRequest<Array<{ sender_type: string; content: string }>>(
+      env,
+      actor.accessToken,
+      `/rest/v1/conversation_messages?select=sender_type,content&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&conversation_id=eq.${encodeURIComponent(conversation.id)}&order=created_at.desc&limit=20`,
+    )
+    return {
+      conversationId: conversation.id,
+      history: rows.reverse(),
+    }
+  }
+
+  const persistPipelineExecution = async (params: {
+    env: TEnv & AIProviderEnv
+    actor: { workspaceId: string; accessToken: string }
+    requestId: string
+    pipelineType: 'lead' | 'onboarding' | 'recovery'
+    model: string
+    leadId?: string
+    conversationId?: string
+    startedAtMs: number
+    status: 'completed' | 'failed' | 'handover' | 'blocked'
+    outcome: string
+    nextStep?: string
+    inputTokens: number
+    outputTokens: number
+    validationStatus: 'validated' | 'failed' | 'fallback'
+    errorCode?: string | null
+    errorMessage?: string | null
+    channel?: string
+    traceNodes?: string[]
+  }): Promise<string> => {
+    const executionId = crypto.randomUUID()
+    const completedAtMs = Date.now()
+    const startedAt = new Date(params.startedAtMs).toISOString()
+    const completedAt = new Date(completedAtMs).toISOString()
+    const latencyMs = Math.max(1, completedAtMs - params.startedAtMs)
+    const totalTokens = params.inputTokens + params.outputTokens
+    const agentName = `pipeline:${params.pipelineType}`
+    const outputPayload = {
+      execution_id: executionId,
+      execution_type: 'pipeline',
+      pipeline_id: params.pipelineType,
+      status: params.status,
+      outcome: params.outcome,
+      next_step: params.nextStep ?? params.outcome,
+      error_code: params.errorCode ?? null,
+      started_at: startedAt,
+      completed_at: completedAt,
+      total_tokens: totalTokens,
+      trace_nodes: params.traceNodes ?? [],
+    }
+    const inputSummary = {
+      pipeline_type: params.pipelineType,
+      channel: params.channel ?? null,
+    }
+
+    if (configured(params.env)) {
+      await supabaseRequest(params.env, params.actor.accessToken, '/rest/v1/ai_agent_executions', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: executionId,
+          workspace_id: params.actor.workspaceId,
+          agent_name: agentName,
+          agent_version: '1.0.0',
+          prompt_version: 'pipeline-v1',
+          model: params.model,
+          lead_id: params.leadId ?? null,
+          conversation_id: params.conversationId ?? null,
+          input_summary: inputSummary,
+          output_payload: outputPayload,
+          confidence: null,
+          input_tokens: params.inputTokens,
+          output_tokens: params.outputTokens,
+          latency_ms: latencyMs,
+          validation_status: params.validationStatus,
+          error_message: params.errorMessage ?? null,
+        }),
+      }).catch((err) => {
+        logEvent('warn', 'pipeline_execution_log_failed', {
+          requestId: params.requestId,
+          workspaceId: params.actor.workspaceId,
+          pipelineType: params.pipelineType,
+          error: err,
+        })
+      })
+    } else {
+      memoryAgentExecutions.unshift({
+        id: executionId,
+        threadId: `${params.actor.workspaceId}:${params.leadId ?? params.conversationId ?? agentName}`,
+        workspaceId: params.actor.workspaceId,
+        agentName: agentName as AgentName,
+        agentVersion: '1.0.0',
+        promptVersion: 'pipeline-v1',
+        model: params.model,
+        dnaVersion: null,
+        leadId: params.leadId,
+        conversationId: params.conversationId,
+        output: outputPayload as any,
+        confidence: 0,
+        inputTokens: params.inputTokens,
+        outputTokens: params.outputTokens,
+        latencyMs,
+        validationStatus: params.validationStatus,
+        executionMode: totalTokens > 0 ? 'live_ai' : 'deterministic_fallback',
+        orchestrationEngine: 'langgraph',
+        graphTrace: (params.traceNodes ?? []).map((node) => ({ node, status: 'completed' as const, detail: params.outcome })),
+        toolsUsed: [],
+        createdAt: completedAt,
+      })
+    }
+    return executionId
+  }
+
   router.post('/ai-agents/pipeline/run', async (c) => {
     const env = deps.localEnv(c.env)
+    const startedAtMs = Date.now()
+    const requestId = getRequestId(c)
+    let trackedActor: { workspaceId: string; accessToken: string } | null = null
+    let trackedPipelineType: 'lead' | 'onboarding' | 'recovery' = 'lead'
+    let trackedModel = 'gpt-4o-mini'
+    let trackedLeadId: string | undefined
+    let trackedConversationId: string | undefined
+    let trackedChannel: string | undefined
+
     try {
       const actor = await deps.requireActor(c, 'leads.manage')
+      trackedActor = actor
       const body = await c.req.json().catch(() => ({})) as Partial<LeadPipelineInput> &
         Partial<OnboardingPipelineInput> &
         Partial<RecoveryPipelineInput> & {
@@ -236,6 +390,11 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           workspace_id?: string
           idempotencyKey?: string
         }
+      trackedPipelineType = body.pipelineType === 'onboarding' || body.pipelineType === 'recovery' ? body.pipelineType : 'lead'
+      trackedModel = body.model || 'gpt-4o-mini'
+      trackedLeadId = body.leadId
+      trackedConversationId = body.conversationId
+      trackedChannel = body.channel
       const requestedWorkspaceId = body.workspaceId ?? body.workspace_id
       if (requestedWorkspaceId && requestedWorkspaceId !== actor.workspaceId) {
         throw new AgentPolicyError(
@@ -244,7 +403,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           403
         )
       }
-      const ctx = await buildActorAgentContext(env, actor, body.model, body.thinkingEffort, getRequestId(c))
+      const ctx = await buildActorAgentContext(env, actor, body.model, body.thinkingEffort, requestId)
 
       if (body.pipelineType === 'onboarding') {
         const result = await runOnboardingPipelineGraph(ctx, {
@@ -257,7 +416,22 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           funnelDirection: body.funnelDirection,
           funnelChannel: body.funnelChannel,
         })
-        return c.json({ data: result }, 201)
+        const executionId = await persistPipelineExecution({
+          env,
+          actor,
+          requestId,
+          pipelineType: 'onboarding',
+          model: ctx.model,
+          startedAtMs,
+          status: 'completed',
+          outcome: result.requiresClientApproval ? 'requires_client_approval' : 'completed',
+          nextStep: result.requiresClientApproval ? 'requires_client_approval' : 'completed',
+          inputTokens: result.totalInputTokens ?? 0,
+          outputTokens: result.totalOutputTokens ?? 0,
+          validationStatus: 'validated',
+          traceNodes: result.trace?.map((t) => t.node),
+        })
+        return c.json({ data: { ...result, executionId } }, 201)
       }
 
       if (body.pipelineType === 'recovery') {
@@ -271,7 +445,24 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           attemptNumber: body.attemptNumber,
           channel: body.channel === 'email' ? 'email' : 'whatsapp',
         })
-        return c.json({ data: result }, 201)
+        const executionId = await persistPipelineExecution({
+          env,
+          actor,
+          requestId,
+          pipelineType: 'recovery',
+          model: ctx.model,
+          leadId: body.leadId,
+          startedAtMs,
+          status: 'completed',
+          outcome: result.noShowRecovery?.recovery_status ?? 'completed',
+          nextStep: result.noShowRecovery?.recovery_status ?? 'completed',
+          inputTokens: result.totalInputTokens ?? 0,
+          outputTokens: result.totalOutputTokens ?? 0,
+          validationStatus: 'validated',
+          channel: body.channel === 'email' ? 'email' : 'whatsapp',
+          traceNodes: result.trace?.map((t) => t.node),
+        })
+        return c.json({ data: { ...result, executionId } }, 201)
       }
 
       let resolvedLeadRecord: Record<string, any> | undefined
@@ -285,7 +476,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           const rows = await supabaseRequest<Array<Record<string, any>>>(
             env,
             actor.accessToken,
-            `/rest/v1/leads?select=id,name,email_normalized,phone_normalized,company,source,status,communication_preferences&id=eq.${encodeURIComponent(body.leadId)}&workspace_id=eq.${actor.workspaceId}&limit=1`
+            `/rest/v1/leads?select=id,name,email_normalized,phone_normalized,company,source,status,opt_out,stage,communication_preferences&id=eq.${encodeURIComponent(body.leadId)}&workspace_id=eq.${actor.workspaceId}&limit=1`
           )
           if (!rows[0]) {
             return c.json({ error: { code: 'LEAD_NOT_FOUND', message: 'Lead not found in this workspace.' } }, 404)
@@ -295,9 +486,55 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
       }
 
       const prefs = (resolvedLeadRecord?.communication_preferences ?? {}) as Record<string, unknown>
+      const resolvedChannel = body.channel === 'email' || body.channel === 'whatsapp' || body.channel === 'web_form' || body.channel === 'web_chat' || body.channel === 'instagram' || body.channel === 'messenger'
+        ? body.channel
+        : 'whatsapp'
+      const resolvedOptedOut = Boolean(body.optedOut || resolvedLeadRecord?.opt_out === true || prefs.opted_out === true)
+      const resolvedChannelConsent =
+        resolvedChannel === 'email'
+          ? (typeof prefs.email_consent === 'boolean' ? prefs.email_consent : body.channelConsent)
+          : resolvedChannel === 'whatsapp'
+            ? (typeof prefs.whatsapp_consent === 'boolean' ? prefs.whatsapp_consent : body.channelConsent)
+            : body.channelConsent
+
+      // Production conversation context is always server-loaded. Caller history
+      // is ignored; demo mode intentionally uses an empty server-controlled history.
+      let resolvedHistory: Array<{ sender_type: string; content: string }> = []
+      const conversationContextRequested = body.latestMessage !== undefined ||
+        body.conversationId !== undefined ||
+        body.conversationHistory !== undefined
+      if (configured(env) && conversationContextRequested) {
+        if (!body.leadId) {
+          return c.json({ error: { code: 'CONVERSATION_NOT_FOUND', message: 'Conversation not found.' } }, 404)
+        }
+        try {
+          const persisted = await loadScopedConversationHistory(env, actor, body.leadId, body.conversationId)
+          if (!persisted) {
+            return c.json({ error: { code: 'CONVERSATION_NOT_FOUND', message: 'Conversation not found.' } }, 404)
+          }
+          trackedConversationId = persisted.conversationId
+          resolvedHistory = persisted.history
+        } catch (error) {
+          logEvent('error', 'conversation_history_load_failed', {
+            requestId,
+            workspaceId: actor.workspaceId,
+            leadId: body.leadId,
+            conversationId: body.conversationId,
+            error,
+          })
+          return c.json({
+            error: {
+              code: 'CONVERSATION_HISTORY_UNAVAILABLE',
+              message: 'Conversation history could not be loaded. No agent was run.',
+              requestId,
+            },
+          }, 503)
+        }
+      }
+
       const result = await runLeadPipelineGraph(ctx, {
         leadId: body.leadId,
-        conversationId: body.conversationId,
+        conversationId: trackedConversationId ?? body.conversationId,
         leadName: body.leadName || String(resolvedLeadRecord?.name ?? 'Prospect'),
         email: body.email ?? (typeof resolvedLeadRecord?.email === 'string' ? resolvedLeadRecord.email : typeof resolvedLeadRecord?.email_normalized === 'string' ? resolvedLeadRecord.email_normalized : undefined),
         phone: body.phone ?? (typeof resolvedLeadRecord?.phone === 'string' ? resolvedLeadRecord.phone : typeof resolvedLeadRecord?.phone_normalized === 'string' ? resolvedLeadRecord.phone_normalized : undefined),
@@ -311,17 +548,29 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
         financingStatus: body.financingStatus ?? (typeof resolvedLeadRecord?.financing_status === 'string' ? resolvedLeadRecord.financing_status : typeof prefs.financing_status === 'string' ? prefs.financing_status : undefined),
         answers: body.answers,
         latestMessage: body.latestMessage,
-        channel: body.channel === 'email' || body.channel === 'whatsapp' || body.channel === 'web_form' || body.channel === 'web_chat' || body.channel === 'instagram' || body.channel === 'messenger'
-          ? body.channel
-          : 'whatsapp',
+        conversationHistory: resolvedHistory,
+        channel: resolvedChannel,
         bookingMode: body.bookingMode,
+        bookingConfigValid: body.bookingConfigValid,
+        bookingValidationStatus: body.bookingValidationStatus,
         availableSlots: body.availableSlots,
         requestedSlot: body.requestedSlot,
         timezone: body.timezone,
-        optedOut: body.optedOut,
+        optedOut: resolvedOptedOut,
+        suppressed: body.suppressed,
+        channelConsent: resolvedChannelConsent,
         hasConfirmedAppointment: body.hasConfirmedAppointment,
+        leadLifecycleStage: body.leadLifecycleStage ?? (typeof resolvedLeadRecord?.stage === 'string' ? resolvedLeadRecord.stage : undefined),
         autoBookThreshold: body.autoBookThreshold,
-        messagesExchanged: body.messagesExchanged,
+        messagesExchanged: body.messagesExchanged ?? resolvedHistory.length,
+        messagesSentLast24h: body.messagesSentLast24h,
+        maxMessagesPer24h: body.maxMessagesPer24h,
+        currentHourUtc: body.currentHourUtc,
+        quietHoursStartUtc: body.quietHoursStartUtc,
+        quietHoursEndUtc: body.quietHoursEndUtc,
+        ignoreQuietHours: body.ignoreQuietHours,
+        workspaceAutomationEnabled: body.workspaceAutomationEnabled,
+        attemptsSoFar: body.attemptsSoFar,
         hoursSinceLastActivity: body.hoursSinceLastActivity,
         rules: body.rules,
       })
@@ -341,8 +590,61 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
         result.evaluationId = stored.id
       }
 
-      return c.json({ data: result }, 201)
-    } catch (error) { return deps.errorResponse(c, error) }
+      const execStatus: 'completed' | 'failed' | 'handover' | 'blocked' =
+        result.nextStep === 'human_handover'
+          ? 'handover'
+          : result.nextStep === 'opt_out_stop' || result.nextStep === 'disqualified_stop' || result.nextStep === 'follow_up_blocked'
+            ? 'blocked'
+            : 'completed'
+      const executionId = await persistPipelineExecution({
+        env,
+        actor,
+        requestId,
+        pipelineType: 'lead',
+        model: ctx.model,
+        leadId: body.leadId,
+          conversationId: trackedConversationId ?? body.conversationId,
+        startedAtMs,
+        status: execStatus,
+        outcome: result.nextStep,
+        nextStep: result.nextStep,
+        inputTokens: result.totalInputTokens ?? 0,
+        outputTokens: result.totalOutputTokens ?? 0,
+        validationStatus: 'validated',
+        channel: resolvedChannel,
+        traceNodes: result.trace?.map((t) => t.node),
+      })
+
+      return c.json({ data: { ...result, executionId } }, 201)
+    } catch (error) {
+      if (trackedActor) {
+        const errCode =
+          error instanceof AgentPolicyError
+            ? error.code
+            : (error as { code?: string })?.code ?? 'PIPELINE_ERROR'
+        const errMsg = error instanceof Error ? error.message.slice(0, 300) : 'Pipeline execution failed'
+        await persistPipelineExecution({
+          env,
+          actor: trackedActor,
+          requestId,
+          pipelineType: trackedPipelineType,
+          model: trackedModel,
+          leadId: trackedLeadId,
+          conversationId: trackedConversationId,
+          startedAtMs,
+          status: 'failed',
+          outcome: 'failed',
+          nextStep: 'failed',
+          inputTokens: 0,
+          outputTokens: 0,
+          validationStatus: 'failed',
+          errorCode: errCode,
+          errorMessage: errMsg,
+          channel: trackedChannel,
+        }).catch(() => {})
+      }
+      return deps.errorResponse(c, error)
+    }
   })
 
   router.post('/ai-agents/:agentName/run', async (c) => {
@@ -364,13 +666,120 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           403
         )
       }
+      let agentInput = body.input ?? {}
+      let resolvedConversationId = body.conversationId
+      let resolvedLeadId = body.leadId
+      if (agentName === 'lead-qualification') {
+        const outerLeadId = typeof body.leadId === 'string' ? body.leadId.trim() : undefined
+        const inputLeadId = typeof agentInput.leadId === 'string' ? agentInput.leadId.trim() : undefined
+        if (outerLeadId && inputLeadId && outerLeadId !== inputLeadId) {
+          return c.json({ error: { code: 'LEAD_NOT_FOUND', message: 'Lead not found in this workspace.' } }, 404)
+        }
+        const qualificationLeadId = outerLeadId ?? inputLeadId
+        if (qualificationLeadId) {
+          let ownedLead: Record<string, any> | undefined
+          if (!configured(env)) {
+            ownedLead = deps.memoryLeads.find(item =>
+              item.id === qualificationLeadId && item.workspace_id === actor.workspaceId
+            )
+          } else {
+            const leadRows = await supabaseRequest<Array<Record<string, any>>>(
+              env,
+              actor.accessToken,
+              `/rest/v1/leads?select=id,workspace_id&id=eq.${encodeURIComponent(qualificationLeadId)}&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&limit=1`
+            )
+            ownedLead = leadRows[0]
+          }
+          if (
+            !ownedLead ||
+            ownedLead.id !== qualificationLeadId ||
+            ownedLead.workspace_id !== actor.workspaceId
+          ) {
+            return c.json({ error: { code: 'LEAD_NOT_FOUND', message: 'Lead not found in this workspace.' } }, 404)
+          }
+          resolvedLeadId = qualificationLeadId
+          agentInput = { ...agentInput, leadId: qualificationLeadId }
+        }
+      }
+      if (agentName === 'conversation-assistant') {
+        if (!body.leadId) {
+          return c.json({ error: { code: 'CONVERSATION_NOT_FOUND', message: 'Conversation not found.' } }, 404)
+        }
+        if (!configured(env)) {
+          const lead = deps.memoryLeads.find(item =>
+            item.id === body.leadId && item.workspace_id === actor.workspaceId
+          )
+          const conversation = deps.memoryConversations.find(item =>
+            item.workspace_id === actor.workspaceId &&
+            item.lead_id === body.leadId &&
+            (!body.conversationId || item.id === body.conversationId)
+          )
+          if (!lead || !conversation) {
+            return c.json({ error: { code: 'CONVERSATION_NOT_FOUND', message: 'Conversation not found.' } }, 404)
+          }
+          const preferences = (lead.communication_preferences ?? {}) as Record<string, unknown>
+          // Demo history is server-controlled and intentionally empty.
+          agentInput = {
+            ...agentInput,
+            history: [],
+            optedOut: Boolean(
+              (agentInput as Record<string, unknown>).optedOut ||
+              lead.opt_out === true ||
+              preferences.opted_out === true
+            ),
+          }
+          resolvedConversationId = conversation.id
+        } else {
+          const leadRows = await supabaseRequest<Array<Record<string, unknown>>>(
+            env,
+            actor.accessToken,
+            `/rest/v1/leads?select=id,opt_out,communication_preferences&id=eq.${encodeURIComponent(body.leadId)}&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&limit=1`
+          )
+          const lead = leadRows[0]
+          if (!lead) {
+            return c.json({ error: { code: 'CONVERSATION_NOT_FOUND', message: 'Conversation not found.' } }, 404)
+          }
+          try {
+            const persisted = await loadScopedConversationHistory(env, actor, body.leadId, body.conversationId)
+            if (!persisted) {
+              return c.json({ error: { code: 'CONVERSATION_NOT_FOUND', message: 'Conversation not found.' } }, 404)
+            }
+            const preferences = (lead.communication_preferences ?? {}) as Record<string, unknown>
+            agentInput = {
+              ...agentInput,
+              history: persisted.history,
+              optedOut: Boolean(
+                (agentInput as Record<string, unknown>).optedOut ||
+                lead.opt_out === true ||
+                preferences.opted_out === true
+              ),
+            }
+            resolvedConversationId = persisted.conversationId
+          } catch (error) {
+            logEvent('error', 'conversation_history_load_failed', {
+              requestId: getRequestId(c),
+              workspaceId: actor.workspaceId,
+              leadId: body.leadId,
+              conversationId: body.conversationId,
+              error,
+            })
+            return c.json({
+              error: {
+                code: 'CONVERSATION_HISTORY_UNAVAILABLE',
+                message: 'Conversation history could not be loaded. No agent was run.',
+                requestId: getRequestId(c),
+              },
+            }, 503)
+          }
+        }
+      }
       const ctx = await buildActorAgentContext(env, actor, body.model, body.thinkingEffort, getRequestId(c))
 
       const execution = await executeAgent(
         agentName,
         ctx,
-        (body.input ?? {}) as any,
-        { leadId: body.leadId, conversationId: body.conversationId }
+        agentInput as any,
+        { leadId: resolvedLeadId, conversationId: resolvedConversationId }
       )
 
       if (configured(env)) {
@@ -382,7 +791,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
             agent_version: execution.agentVersion,
             prompt_version: execution.promptVersion,
             model: execution.model,
-            lead_id: execution.leadId ?? null,
+            lead_id: execution.leadId ?? resolvedLeadId ?? null,
             conversation_id: execution.conversationId ?? null,
             input_summary: body.input ?? {},
             output_payload: execution.output,
@@ -576,43 +985,148 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
     const id = c.req.param('id')
     try {
       const actor = await deps.requireActor(c, 'workflows.manage', 'ai_funnel')
-      const camp = memoryCampaigns.find(cm => cm.id === id && cm.workspace_id === actor.workspaceId)
       if (!configured(env)) {
+        const camp = memoryCampaigns.find(cm => cm.id === id && cm.workspace_id === actor.workspaceId)
         if (!camp) return c.json({ error: { code: 'NOT_FOUND', message: 'Campaign not found.' } }, 404)
         if (camp.direction === 'outbound' && !camp.client_approved) {
           return c.json({ error: { code: 'APPROVAL_REQUIRED', message: 'Outbound campaigns require explicit client approval before dispatching.' } }, 409)
         }
-        const eligibleLeads = deps.memoryLeads.filter(l => {
-          if (l.workspace_id !== actor.workspaceId) return false
-          const isSuppressed = memorySuppressions.some(s => s.workspace_id === actor.workspaceId && (s.contact_identifier === l.email?.toLowerCase() || s.contact_identifier === l.phone))
-          const policy = evaluateAutomationPolicy({
-            channel: camp.channel === 'email' ? 'email' : 'whatsapp',
-            hasConsent: Boolean(l.consent),
-            optedOut: isSuppressed,
+        const channel: 'email' | 'whatsapp' = camp.channel === 'email' ? 'email' : 'whatsapp'
+        const eligibleIds: string[] = []
+        const blocked: Array<{ lead_id: string; reason_code: string }> = []
+        for (const l of deps.memoryLeads) {
+          if (l.workspace_id !== actor.workspaceId) continue
+          const prefs = (l.communication_preferences ?? {}) as Record<string, unknown>
+          const emailNorm = typeof l.email === 'string' ? l.email.toLowerCase() : ''
+          const phoneNorm = typeof l.phone === 'string' ? l.phone : ''
+          const phoneDigits = phoneNorm.replace(/\D/g, '')
+          const isSuppressed = memorySuppressions.some(
+            (s) =>
+              s.workspace_id === actor.workspaceId &&
+              (s.contact_identifier === emailNorm ||
+                s.contact_identifier === phoneNorm ||
+                (Boolean(phoneDigits) && s.contact_identifier.replace(/\D/g, '') === phoneDigits))
+          )
+          const hasConsent =
+            channel === 'email'
+              ? (typeof prefs.email_consent === 'boolean' ? prefs.email_consent : Boolean(l.consent))
+              : (typeof prefs.whatsapp_consent === 'boolean' ? prefs.whatsapp_consent : Boolean(l.consent))
+          const policy = canProceedToFollowUp({
+            channel,
+            hasConsent,
+            optedOut: Boolean(l.opt_out === true || prefs.opted_out === true),
+            suppressed: isSuppressed,
+            leadLifecycleStage: typeof l.stage === 'string' ? l.stage : undefined,
             isDemoWorkspace: true,
           })
-          return policy.allowed
-        })
+          if (policy.allowed) {
+            eligibleIds.push(l.id)
+          } else {
+            blocked.push({ lead_id: l.id, reason_code: policy.reasonCode })
+          }
+        }
         return c.json({
           data: {
             campaign_id: camp.id,
             delivery_mode: 'simulated',
-            dispatched_count: eligibleLeads.length,
-            lead_ids: eligibleLeads.map(l => l.id),
+            dispatched_count: eligibleIds.length,
+            blocked_count: blocked.length,
+            lead_ids: eligibleIds,
+            blocked,
           },
         })
       }
-      const campRows = await supabaseRequest<Array<{ id: string; direction: string; channel: string; client_approved: boolean }>>(env, actor.accessToken, `/rest/v1/campaigns?select=id,direction,channel,client_approved&id=eq.${id}&workspace_id=eq.${actor.workspaceId}&limit=1`)
+
+      const campRows = await supabaseRequest<Array<{ id: string; direction: string; channel: string; client_approved: boolean }>>(
+        env,
+        actor.accessToken,
+        `/rest/v1/campaigns?select=id,direction,channel,client_approved&id=eq.${encodeURIComponent(id)}&workspace_id=eq.${actor.workspaceId}&limit=1`
+      )
       if (!campRows[0]) return c.json({ error: { code: 'NOT_FOUND', message: 'Campaign not found.' } }, 404)
       if (campRows[0].direction === 'outbound' && !campRows[0].client_approved) {
         return c.json({ error: { code: 'APPROVAL_REQUIRED', message: 'Outbound campaigns require explicit client approval before dispatching.' } }, 409)
       }
-      const leads = await supabaseRequest<Array<{ id: string; communication_preferences?: Record<string, unknown> }>>(env, actor.accessToken, `/rest/v1/leads?select=id,communication_preferences&workspace_id=eq.${actor.workspaceId}&limit=50`)
-      const eligible = leads.filter(l => {
-        const prefs = l.communication_preferences ?? {}
-        return evaluateAutomationPolicy({ channel: campRows[0].channel === 'email' ? 'email' : 'whatsapp', hasConsent: true, optedOut: prefs.opted_out === true }).allowed
+      const channel: 'email' | 'whatsapp' = campRows[0].channel === 'email' ? 'email' : 'whatsapp'
+
+      const [leads, suppressionRows, emailSuppressionRows] = await Promise.all([
+        supabaseRequest<Array<{
+          id: string
+          opt_out?: boolean
+          stage?: string
+          email_normalized?: string | null
+          phone_normalized?: string | null
+          whatsapp_number?: string | null
+          communication_preferences?: Record<string, unknown> | null
+        }>>(
+          env,
+          actor.accessToken,
+          `/rest/v1/leads?select=id,opt_out,stage,email_normalized,phone_normalized,whatsapp_number,communication_preferences&workspace_id=eq.${actor.workspaceId}&limit=50`
+        ),
+        supabaseServiceRequest<Array<{ value?: string; contact_identifier?: string }>>(
+          env,
+          `/rest/v1/suppression_list?select=value,contact_identifier&workspace_id=eq.${actor.workspaceId}&limit=500`
+        ).catch(() => []),
+        channel === 'email'
+          ? supabaseServiceRequest<Array<{ email_normalized?: string }>>(
+              env,
+              `/rest/v1/email_suppressions?select=email_normalized&workspace_id=eq.${actor.workspaceId}&limit=500`
+            ).catch(() => [])
+          : Promise.resolve([]),
+      ])
+
+      const suppressedIdentifiers = new Set<string>()
+      for (const row of suppressionRows) {
+        const raw = (row.contact_identifier ?? row.value ?? '').trim().toLowerCase()
+        if (raw) suppressedIdentifiers.add(raw)
+        const digits = raw.replace(/\D/g, '')
+        if (digits) suppressedIdentifiers.add(digits)
+      }
+      for (const row of emailSuppressionRows) {
+        const email = (row.email_normalized ?? '').trim().toLowerCase()
+        if (email) suppressedIdentifiers.add(email)
+      }
+
+      const eligibleIds: string[] = []
+      const blocked: Array<{ lead_id: string; reason_code: string }> = []
+      for (const l of leads) {
+        const prefs = (l.communication_preferences ?? {}) as Record<string, unknown>
+        const emailNorm = (l.email_normalized ?? '').trim().toLowerCase()
+        const phoneDigits = (l.phone_normalized ?? '').replace(/\D/g, '')
+        const waDigits = (l.whatsapp_number ?? '').replace(/\D/g, '')
+        const isSuppressed =
+          Boolean(prefs.suppressed === true) ||
+          (Boolean(emailNorm) && suppressedIdentifiers.has(emailNorm)) ||
+          (Boolean(phoneDigits) && suppressedIdentifiers.has(phoneDigits)) ||
+          (Boolean(waDigits) && suppressedIdentifiers.has(waDigits))
+        const hasConsent =
+          channel === 'email'
+            ? prefs.email_consent === true
+            : prefs.whatsapp_consent === true
+
+        const policy = canProceedToFollowUp({
+          channel,
+          hasConsent,
+          optedOut: Boolean(l.opt_out === true || prefs.opted_out === true),
+          suppressed: isSuppressed,
+          leadLifecycleStage: typeof l.stage === 'string' ? l.stage : undefined,
+        })
+        if (policy.allowed) {
+          eligibleIds.push(l.id)
+        } else {
+          blocked.push({ lead_id: l.id, reason_code: policy.reasonCode })
+        }
+      }
+
+      return c.json({
+        data: {
+          campaign_id: id,
+          delivery_mode: 'queued',
+          dispatched_count: eligibleIds.length,
+          blocked_count: blocked.length,
+          lead_ids: eligibleIds,
+          blocked,
+        },
       })
-      return c.json({ data: { campaign_id: id, delivery_mode: 'queued', dispatched_count: eligible.length, lead_ids: eligible.map(l => l.id) } })
     } catch (error) { return deps.errorResponse(c, error) }
   })
 

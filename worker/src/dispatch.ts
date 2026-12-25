@@ -1,6 +1,6 @@
 import { ResendEmailProvider } from './email-provider.ts'
 import { sendMetaWhatsAppMessage, type IntegrationsEnv } from './integrations.ts'
-import { computeRetryBackoffMinutes, evaluateAutomationPolicy } from '../../packages/automations/src/index.ts'
+import { canProceedToFollowUp, computeRetryBackoffMinutes } from '../../packages/automations/src/index.ts'
 import { logEvent } from './logger.ts'
 import type { SupabaseEnv } from './supabase.ts'
 import { processWorkflowBatch } from './workflow-engine.ts'
@@ -12,7 +12,11 @@ export type DispatchEnv = SupabaseEnv & IntegrationsEnv & {
   MAX_ACTION_ATTEMPTS?: string
   DISPATCH_WORKER_ID?: string
   DISPATCH_LEASE_SECONDS?: string
+  ENABLE_BACKGROUND_DISPATCH?: string
 }
+
+export const isBackgroundDispatchEnabled = (env: { ENABLE_BACKGROUND_DISPATCH?: string }): boolean =>
+  env.ENABLE_BACKGROUND_DISPATCH === 'true'
 
 type Action = {
   id: string
@@ -83,6 +87,9 @@ const format = (value: string, lead: DbLead) =>
   value.replaceAll('{{name}}', lead.name).replaceAll('{{company}}', lead.company ?? '').replaceAll('{{email}}', lead.email_normalized ?? '')
 
 export async function dispatchDueActions(env: DispatchEnv) {
+  if (!isBackgroundDispatchEnabled(env)) {
+    return { claimed: 0, completed: 0, failed: 0, skipped: 'background dispatch disabled' }
+  }
   if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
     return { claimed: 0, completed: 0, failed: 0, skipped: 'scheduler credentials not configured' }
   }
@@ -203,6 +210,36 @@ export async function dispatchDueActions(env: DispatchEnv) {
   return { claimed: actions.length, completed, failed, workerId, workflows }
 }
 
+async function resolveAuthoritativeConversationStatus(
+  env: DispatchEnv,
+  workspaceId: string,
+  leadId: string,
+  explicitConversationId?: string
+): Promise<'open' | 'waiting_human' | 'closed'> {
+  if (explicitConversationId) {
+    const rows = await db<Array<{ id: string; status?: string }>>(
+      env,
+      `/rest/v1/conversations?select=id,status&id=eq.${encodeURIComponent(explicitConversationId)}&workspace_id=eq.${encodeURIComponent(workspaceId)}&lead_id=eq.${encodeURIComponent(leadId)}&limit=1`
+    )
+    if (!rows[0]?.status) {
+      throw Object.assign(new Error('Conversation not found or tenant mismatch.'), { permanent: true })
+    }
+    return rows[0].status === 'waiting_human'
+      ? 'waiting_human'
+      : rows[0].status === 'closed'
+        ? 'closed'
+        : 'open'
+  }
+  const rows = await db<Array<{ status?: string }>>(
+    env,
+    `/rest/v1/conversations?select=status&workspace_id=eq.${encodeURIComponent(workspaceId)}&lead_id=eq.${encodeURIComponent(leadId)}&limit=20`
+  )
+  if (rows.some((r) => r.status === 'waiting_human')) {
+    return 'waiting_human'
+  }
+  return 'open'
+}
+
 async function executeFollowupStep(env: DispatchEnv, action: Action) {
   const leadId = String(action.payload.lead_id ?? '')
   const stepId = String(action.payload.step_id ?? '')
@@ -228,16 +265,23 @@ async function executeFollowupStep(env: DispatchEnv, action: Action) {
   if (!step) throw Object.assign(new Error('Follow-up step no longer exists.'), { permanent: true })
 
   const channel = step.action_type === 'email' ? 'email' : step.action_type === 'whatsapp' ? 'whatsapp' : 'internal'
+  const conversationStatus = await resolveAuthoritativeConversationStatus(
+    env,
+    action.workspace_id,
+    leadId,
+    typeof action.payload.conversation_id === 'string' ? action.payload.conversation_id : undefined
+  )
   const hasConsent = channel === 'email' ? preferences.email_consent === true : channel === 'whatsapp' ? preferences.whatsapp_consent !== false : true
-  const policy = evaluateAutomationPolicy({
+  const policy = canProceedToFollowUp({
     channel,
     hasConsent,
     optedOut: lead.opt_out === true || preferences.opted_out === true,
+    conversationStatus,
     isDemoWorkspace,
   })
 
   if (!policy.allowed) {
-    await settle(env, action, 'cancelled', policy.reason ?? 'policy_blocked')
+    await settle(env, action, 'cancelled', policy.reasonCode.toLowerCase())
     return
   }
 
@@ -253,7 +297,7 @@ async function executeFollowupStep(env: DispatchEnv, action: Action) {
     const subject = format(step.config.subject ?? '', lead)
     const body = format(step.config.body ?? '', lead)
     if (!subject.trim() || !body.trim()) throw Object.assign(new Error('Email subject or body is blank.'), { permanent: true })
-    if (policy.deliveryMode === 'simulated') {
+    if (policy.metadata.deliveryMode === 'simulated') {
       providerReference = `demo-email-${action.id}`
     } else {
       if (!env.RESEND_API_KEY || !env.RESEND_FROM_EMAIL) {
@@ -275,7 +319,7 @@ async function executeFollowupStep(env: DispatchEnv, action: Action) {
     if (!targetPhone) throw Object.assign(new Error('Lead has no WhatsApp/phone number.'), { permanent: true })
     const body = format(step.config.body ?? '', lead)
     if (!body.trim()) throw Object.assign(new Error('WhatsApp message body is blank.'), { permanent: true })
-    if (policy.deliveryMode === 'simulated') {
+    if (policy.metadata.deliveryMode === 'simulated') {
       providerReference = `demo-wa-${action.id}`
     } else {
       if (!env.META_WHATSAPP_TOKEN || !env.META_WHATSAPP_PHONE_ID) {
@@ -487,8 +531,27 @@ async function executeDirectMessage(env: DispatchEnv, action: Action, channel: '
   const leadRows = await db<DbLead[]>(env, `/rest/v1/leads?select=id,name,email_normalized,phone,whatsapp_number,company,opt_out,communication_preferences&id=eq.${encodeURIComponent(leadId)}&workspace_id=eq.${action.workspace_id}&limit=1`)
   const lead = leadRows[0]
   if (!lead) throw Object.assign(new Error('Lead record was removed.'), { permanent: true })
-  if (lead.opt_out === true || lead.communication_preferences?.opted_out === true) {
-    await settle(env, action, 'cancelled', 'lead_opted_out')
+  const isDemoWorkspace = env.DEMO_MODE === 'true'
+  const preferences = lead.communication_preferences ?? {}
+  const hasConsent =
+    channel === 'email'
+      ? preferences.email_consent !== false
+      : preferences.whatsapp_consent !== false
+  const conversationStatus = await resolveAuthoritativeConversationStatus(
+    env,
+    action.workspace_id,
+    leadId,
+    typeof action.payload.conversation_id === 'string' ? action.payload.conversation_id : undefined
+  )
+  const directPolicy = canProceedToFollowUp({
+    channel,
+    hasConsent,
+    optedOut: lead.opt_out === true || preferences.opted_out === true,
+    conversationStatus,
+    isDemoWorkspace,
+  })
+  if (!directPolicy.allowed) {
+    await settle(env, action, 'cancelled', directPolicy.reasonCode.toLowerCase())
     return
   }
 

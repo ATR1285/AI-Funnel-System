@@ -11,7 +11,8 @@ export const bookingAssistantInputSchema = z.object({
 
 export const bookingAssistantOutputSchema = z.object({
   action: z.enum(['offer_slots', 'create_confirmed_booking', 'create_pending_request', 'request_preferred_time']),
-  booking_status_to_set: z.enum(['confirmed', 'pending']).optional(),
+  booking_status_to_set: z.enum(['pending']).optional(),
+  recommended_slot: z.string().optional(),
   reply_text: z.string(),
   offered_slots: z.array(z.string()),
   requires_human_confirmation: z.boolean(),
@@ -30,11 +31,13 @@ export async function runBookingAssistantAgent(
 
   if (input.bookingMode === 'connected_calendar') {
     if (input.requestedSlot && input.availableSlots.includes(input.requestedSlot)) {
+      // AI agent may only recommend a booking slot. Platform execution alone confirms after DB + calendar writes succeed.
       return {
         output: {
-          action: 'create_confirmed_booking',
-          booking_status_to_set: 'confirmed',
-          reply_text: `Great — I have requested your ${input.requestedSlot} (${input.timezone}) slot with ${businessName}. You will receive a calendar confirmation shortly.`,
+          action: 'create_pending_request',
+          booking_status_to_set: 'pending',
+          recommended_slot: input.requestedSlot,
+          reply_text: `Great — I have requested your ${input.requestedSlot} (${input.timezone}) slot with ${businessName}. You will receive a confirmation once the platform verifies availability.`,
           offered_slots: [],
           requires_human_confirmation: false,
           confidence: 0.94,

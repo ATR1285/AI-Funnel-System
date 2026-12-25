@@ -7,6 +7,48 @@ export class SupabaseHttpError extends Error {
   constructor(message: string, readonly status: number, readonly code = 'SUPABASE_ERROR') { super(message); this.name = 'SupabaseHttpError' }
 }
 
+export const APP_ENV_DEFAULTS = {
+  APP_ORIGIN: 'http://localhost:5173',
+} as const
+
+function pickDefinedEnv<T extends object>(source?: T): Partial<T> {
+  if (!source) return {}
+  const defined: Partial<T> = {}
+  for (const [key, value] of Object.entries(source)) {
+    if (value !== undefined) {
+      Reflect.set(defined, key, value)
+    }
+  }
+  return defined
+}
+
+/**
+ * Resolves runtime environment bindings with precedence:
+ * request environment > process.env > application defaults.
+ * Safe in Cloudflare Workers where global `process` may be undefined.
+ */
+export function resolveRuntimeEnv<T extends object = SupabaseEnv>(
+  requestEnv?: T,
+  processEnv?: Record<string, string | undefined> | null
+): Partial<T> & { APP_ORIGIN: string } {
+  const fallbackProcessEnv =
+    processEnv === undefined
+      ? typeof process !== 'undefined'
+        ? (process.env as Record<string, string | undefined>)
+        : undefined
+      : processEnv ?? undefined
+
+  return {
+    ...APP_ENV_DEFAULTS,
+    ...pickDefinedEnv(fallbackProcessEnv as Partial<T> | undefined),
+    ...pickDefinedEnv(requestEnv),
+    APP_ORIGIN:
+      (pickDefinedEnv(requestEnv) as { APP_ORIGIN?: string }).APP_ORIGIN ??
+      fallbackProcessEnv?.APP_ORIGIN ??
+      APP_ENV_DEFAULTS.APP_ORIGIN,
+  }
+}
+
 export const isDemoMode = (env?: SupabaseEnv) => env?.DEMO_MODE === 'true' || !Boolean(env?.SUPABASE_URL && env?.SUPABASE_ANON_KEY)
 export const configured = (env?: SupabaseEnv) => env?.DEMO_MODE !== 'true' && Boolean(env?.SUPABASE_URL && env?.SUPABASE_ANON_KEY)
 const base = (env: SupabaseEnv) => env.SUPABASE_URL!.replace(/\/$/, '')
@@ -74,7 +116,7 @@ export async function supabaseStorageRequest(
 }
 
 export async function workspaceActor(c: Context<{ Bindings: SupabaseEnv }>, permission?: string, moduleCode?: string): Promise<WorkspaceActor> {
-  const env: SupabaseEnv = { ...(c.env ?? {}), ...(typeof process !== 'undefined' ? (process.env as SupabaseEnv) : {}) }
+  const env = resolveRuntimeEnv<SupabaseEnv>(c.env)
   const authorization = c.req.header('Authorization')
   const token = authorization?.match(/^Bearer\s+(.+)$/i)?.[1]
   if (!token) throw new SupabaseHttpError('Sign in to continue.', 401, 'AUTH_REQUIRED')

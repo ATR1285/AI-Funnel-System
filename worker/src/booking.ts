@@ -788,3 +788,179 @@ export async function verifyLeadBookingEligibility<TEnv extends PrivilegedEnv>(p
   })
   throw new SupabaseHttpError(rejection.message, 422, rejection.code)
 }
+
+export type PlatformBookingValidationStatus =
+  | 'available'
+  | 'slot_conflict'
+  | 'duplicate_request'
+  | 'manual_mode'
+  | 'calendar_api_failure'
+  | 'database_failure'
+  | 'timeout'
+  | 'invalid_config'
+
+export type PlatformBookingValidationResult = {
+  status: PlatformBookingValidationStatus
+  allowedToBook: boolean
+  reason: string
+  slot?: AvailableSlot
+  existingAppointmentId?: string
+}
+
+/**
+ * Authoritative platform-level booking validation.
+ * Never trusts AI-generated availableSlots; never treats API failures or timeouts as available.
+ */
+export async function validatePlatformBookingSlot(params: {
+  config: WorkspaceBookingConfig
+  bookingMode: 'connected_calendar' | 'manual'
+  requestedSlotUtc?: string
+  durationMinutes?: number
+  idempotencyKey?: string
+  existingIdempotencyKeys?: Set<string>
+  existingAppointments: ActiveAppointmentWindow[]
+  checkExternalCalendar?: (slotUtc: string, durationMinutes: number) => Promise<'available' | 'conflict'>
+  calendarTimeoutMs?: number
+}): Promise<PlatformBookingValidationResult> {
+  const { config, bookingMode, requestedSlotUtc, existingAppointments } = params
+
+  if (!config || !config.workspace_id || !config.active || !isValidIanaTimezone(config.timezone)) {
+    return {
+      status: 'invalid_config',
+      allowedToBook: false,
+      reason: 'Workspace booking configuration is missing, inactive, or uses an invalid timezone.',
+    }
+  }
+
+  if (params.idempotencyKey && params.existingIdempotencyKeys?.has(params.idempotencyKey)) {
+    return {
+      status: 'duplicate_request',
+      allowedToBook: false,
+      reason: 'A booking request with this idempotency key has already been processed.',
+    }
+  }
+
+  if (bookingMode === 'manual') {
+    return {
+      status: 'manual_mode',
+      allowedToBook: false,
+      reason: 'Manual booking mode requires creating a pending request for human confirmation.',
+    }
+  }
+
+  if (!requestedSlotUtc || Number.isNaN(Date.parse(requestedSlotUtc))) {
+    return {
+      status: 'invalid_config',
+      allowedToBook: false,
+      reason: 'Requested booking slot must be a valid ISO timestamp.',
+    }
+  }
+
+  const duration = params.durationMinutes ?? config.booking_settings.appointment_duration_minutes
+  const reqMs = Date.parse(requestedSlotUtc)
+  const reqDate = getTzParts(reqMs, config.timezone).dateStr
+  const slots = calculateAvailableSlots({
+    config,
+    existingAppointments,
+    startDate: reqDate,
+    days: 1,
+    durationMinutes: duration,
+  })
+  const matched = slots.find((s) => Date.parse(s.start_time_utc) === reqMs)
+  if (!matched) {
+    return {
+      status: 'slot_conflict',
+      allowedToBook: false,
+      reason: 'Requested slot is unavailable or conflicts with an existing appointment or business hours.',
+    }
+  }
+
+  if (params.checkExternalCalendar) {
+    const timeoutMs = params.calendarTimeoutMs ?? 5000
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const extResult = await Promise.race([
+        params.checkExternalCalendar(matched.start_time_utc, duration),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error('Calendar check timed out'), { name: 'TimeoutError' })), timeoutMs)
+        }),
+      ])
+      if (extResult === 'conflict') {
+        return {
+          status: 'slot_conflict',
+          allowedToBook: false,
+          reason: 'External calendar reports a conflict for the requested slot.',
+        }
+      }
+    } catch (err) {
+      const name = err instanceof Error ? err.name : ''
+      if (name === 'TimeoutError' || name === 'AbortError') {
+        return {
+          status: 'timeout',
+          allowedToBook: false,
+          reason: 'External calendar availability check timed out.',
+        }
+      }
+      return {
+        status: 'calendar_api_failure',
+        allowedToBook: false,
+        reason: 'External calendar availability check failed.',
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  return {
+    status: 'available',
+    allowedToBook: true,
+    reason: 'Slot verified against workspace config, database conflicts, and external calendar.',
+    slot: matched,
+  }
+}
+
+export type BookingReconciliationResult = {
+  finalStatus: 'confirmed' | 'pending_reconciliation' | 'failed'
+  requiresHuman: boolean
+  reason: string
+}
+
+/**
+ * Reconciles database appointment write + external calendar write so the platform
+ * never reports a false confirmation when DB and calendar states disagree.
+ */
+export function reconcileBookingOutcome(input: {
+  dbWriteOk: boolean
+  calendarWriteOk: boolean
+  calendarErrorReason?: string
+  bookingMode: 'connected_calendar' | 'manual'
+}): BookingReconciliationResult {
+  if (!input.dbWriteOk) {
+    return {
+      finalStatus: 'failed',
+      requiresHuman: input.calendarWriteOk,
+      reason: input.calendarWriteOk
+        ? 'Calendar event created but database write failed; manual reconciliation required.'
+        : 'Database booking write failed.',
+    }
+  }
+  if (input.bookingMode === 'manual') {
+    return {
+      finalStatus: 'pending_reconciliation',
+      requiresHuman: true,
+      reason: 'Manual booking request persisted as pending human approval.',
+    }
+  }
+  if (!input.calendarWriteOk) {
+    return {
+      finalStatus: 'pending_reconciliation',
+      requiresHuman: true,
+      reason: input.calendarErrorReason ?? 'Database reservation saved, but external calendar sync failed; reconciliation required.',
+    }
+  }
+  return {
+    finalStatus: 'confirmed',
+    requiresHuman: false,
+    reason: 'Both database reservation and external calendar sync succeeded.',
+  }
+}
