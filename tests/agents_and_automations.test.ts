@@ -195,8 +195,9 @@ test('LangGraph Multi-Agent Pipelines: onboarding and recovery workflows cover a
   })
   assert.equal(recovery.eligibleForOutreach, true)
   assert.equal(recovery.noShowRecovery?.recovery_status, 'scheduled')
-  assert.equal(recovery.followUp?.should_send, true)
-  assert.deepEqual(recovery.trace.map(t => t.node), ['policy_guard', 'no-show-recovery', 'follow-up-strategy'])
+  assert.equal(recovery.followUp, undefined)
+  assert.equal(recovery.followUpEligibility?.allowed, true)
+  assert.deepEqual(recovery.trace.map(t => t.node), ['policy_guard', 'no-show-recovery', 'recovery_eligibility_gate'])
 
   const recoveryApi = await app.request('/api/v1/ai-agents/pipeline/run', {
     method: 'POST',

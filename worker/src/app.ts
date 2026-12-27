@@ -2741,9 +2741,15 @@ async function authorizeManualDraft(
         memorySuppressions.some(
           (s) =>
             s.workspace_id === actor.workspaceId &&
-            ((Boolean(emailNorm) && s.contact_identifier.toLowerCase() === emailNorm) ||
-              (Boolean(phoneRaw) && s.contact_identifier === phoneRaw) ||
-              (Boolean(phoneDigits) && s.contact_identifier.replace(/\D/g, '') === phoneDigits))
+            (s.channel === 'all' || s.channel === channel ||
+              (channel === 'internal' && (s.channel === 'email' || s.channel === 'whatsapp'))) &&
+            (channel === 'email'
+              ? Boolean(emailNorm) && s.contact_identifier.toLowerCase() === emailNorm
+              : channel === 'whatsapp'
+                ? Boolean(phoneDigits) && s.contact_identifier.replace(/\D/g, '') === phoneDigits
+                : channel === 'internal' &&
+                  ((Boolean(emailNorm) && s.contact_identifier.toLowerCase() === emailNorm) ||
+                    (Boolean(phoneDigits) && s.contact_identifier.replace(/\D/g, '') === phoneDigits)))
         ) ||
         (channel === 'email' &&
           Boolean(emailNorm) &&
@@ -2751,15 +2757,26 @@ async function authorizeManualDraft(
             (s) => s.workspace_id === actor.workspaceId && s.email_normalized === emailNorm
           ))
     } else {
-      const identifiers = [emailNorm, phoneRaw, phoneDigits].filter(Boolean)
+      const identifiers = channel === 'email'
+        ? [emailNorm].filter(Boolean)
+        : channel === 'whatsapp'
+          ? [phoneDigits].filter(Boolean)
+          : channel === 'internal'
+            ? [emailNorm, phoneDigits].filter(Boolean)
+            : []
       if (identifiers.length > 0) {
         const filters = identifiers
-          .flatMap((v) => [`value.eq.${encodeURIComponent(v)}`, `contact_identifier.eq.${encodeURIComponent(v)}`])
+          .map((v) => `contact_identifier.eq.${encodeURIComponent(v)}`)
           .join(',')
+        const suppressionChannels = channel === 'email'
+          ? 'all,email'
+          : channel === 'whatsapp'
+            ? 'all,whatsapp'
+            : 'all,email,whatsapp'
         try {
           const supRows = await supabaseServiceRequest<Array<{ id: string }>>(
             env,
-            `/rest/v1/suppression_list?select=id&workspace_id=eq.${actor.workspaceId}&or=(${filters})&limit=1`
+            `/rest/v1/suppression_list?select=id&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&channel=in.(${suppressionChannels})&or=(${filters})&limit=1`
           )
           if (supRows.length > 0) suppressed = true
         } catch {
@@ -5304,8 +5321,8 @@ app.post('/webhooks/telephony/missed-call', async (c) => {
     (configured(env) && env.SUPABASE_SERVICE_ROLE_KEY && normalizedDigits
       ? (await supabaseServiceRequest<Array<{ id: string }>>(
           env,
-          `/rest/v1/suppression_list?select=id&workspace_id=eq.${encodeURIComponent(workspaceId)}&value=eq.${encodeURIComponent(normalizedDigits)}&limit=1`
-        ).catch(() => [])).length > 0
+          `/rest/v1/suppression_list?select=id&workspace_id=eq.${encodeURIComponent(workspaceId)}&channel=in.(all,whatsapp)&contact_identifier=eq.${encodeURIComponent(normalizedDigits)}&limit=1`
+        ).catch(() => [{ id: 'suppression_lookup_failed' }])).length > 0
       : false)
   )
   const explicitWhatsappConsent = prefs.whatsapp_consent === true

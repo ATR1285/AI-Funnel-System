@@ -130,7 +130,7 @@ test('Campaign Dispatch — live mode enforces opt_out, communication_preference
     }
     if (url.includes('/rest/v1/suppression_list?')) {
       queriedSuppressions = true
-      return new Response(JSON.stringify([{ value: 'suppressed@example.com' }]), { status: 200 })
+      return new Response(JSON.stringify([{ channel: 'email', contact_identifier: 'suppressed@example.com' }]), { status: 200 })
     }
     if (url.includes('/rest/v1/email_suppressions?')) {
       queriedEmailSuppressions = true

@@ -196,7 +196,7 @@ test('API: no-show recovery sequence triggers automated re-engagement flow', asy
   assert.equal(reschedJson.status, 'RESCHEDULED')
 })
 
-test('API: telephony missed-call webhook converts caller into active lead with instant WhatsApp', async () => {
+test('API: telephony missed-call webhook without a verified workspace requires safe human follow-up', async () => {
   const missedCallRes = await request('/webhooks/telephony/missed-call', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -205,10 +205,13 @@ test('API: telephony missed-call webhook converts caller into active lead with i
       caller_name: 'Dr. Robert Harrison'
     })
   })
-  assert.equal(missedCallRes.status, 201)
-  const data = (await missedCallRes.json() as { data: { success: boolean; recovery_message_dispatched: boolean; channel: string } }).data
+  assert.equal(missedCallRes.status, 202)
+  const data = (await missedCallRes.json() as { data: { success: boolean; status: string; reason: string; recovery_message_dispatched: boolean; human_task_created: boolean; channel: string } }).data
   assert.equal(data.success, true)
-  assert.equal(data.recovery_message_dispatched, true)
+  assert.equal(data.status, 'human_follow_up_required')
+  assert.equal(data.reason, 'WORKSPACE_REQUIRED')
+  assert.equal(data.recovery_message_dispatched, false)
+  assert.equal(data.human_task_created, false)
   assert.equal(data.channel, 'whatsapp')
 })
 

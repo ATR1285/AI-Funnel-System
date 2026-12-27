@@ -408,8 +408,45 @@ async function executeAppointmentReminder(env: DispatchEnv, action: Action) {
 
   const isDemoWorkspace = Boolean(wsRows[0]?.is_demo) || env.DEMO_MODE === 'true'
   const preferences = lead.communication_preferences ?? {}
-  if (lead.opt_out === true || preferences.opted_out === true) {
-    await settle(env, action, 'cancelled', 'lead_opted_out')
+  const effectiveChannel = channel === 'email' || channel === 'whatsapp' ? channel : 'internal'
+  const explicitConversationId = typeof action.payload.conversation_id === 'string' ? action.payload.conversation_id : undefined
+  const target = channel === 'email'
+    ? lead.email_normalized?.trim().toLowerCase() ?? ''
+    : channel === 'whatsapp'
+      ? (lead.whatsapp_number || lead.phone || '').replace(/\D/g, '')
+      : ''
+  const suppressionChannel = channel === 'email' || channel === 'whatsapp' ? channel : 'all'
+  const [conversationStatus, suppressionRows, emailSuppressionRows] = await Promise.all([
+    resolveAuthoritativeConversationStatus(env, action.workspace_id, leadId, explicitConversationId),
+    db<Array<{ channel?: string; contact_identifier?: string }>>(
+      env,
+      `/rest/v1/suppression_list?select=contact_identifier,channel&workspace_id=eq.${encodeURIComponent(action.workspace_id)}&contact_identifier=eq.${encodeURIComponent(target)}&channel=in.(all,${suppressionChannel})&limit=1`
+    ),
+    channel === 'email'
+      ? db<Array<{ email_normalized?: string }>>(
+          env,
+          `/rest/v1/email_suppressions?select=email_normalized&workspace_id=eq.${encodeURIComponent(action.workspace_id)}&email_normalized=eq.${encodeURIComponent(lead.email_normalized ?? '')}&limit=1`
+        )
+      : Promise.resolve([]),
+  ])
+  const suppressed = suppressionRows.some(row =>
+    row.channel === 'all' || row.channel === suppressionChannel
+  ) || emailSuppressionRows.length > 0
+  const hasConsent = channel === 'email'
+    ? preferences.email_consent === true
+    : channel === 'whatsapp'
+      ? preferences.whatsapp_consent === true
+      : true
+  const policy = canProceedToFollowUp({
+    channel: effectiveChannel,
+    hasConsent,
+    optedOut: lead.opt_out === true || preferences.opted_out === true,
+    suppressed,
+    conversationStatus,
+    isDemoWorkspace,
+  })
+  if (!policy.allowed) {
+    await settle(env, action, 'cancelled', policy.reasonCode.toLowerCase())
     return
   }
 

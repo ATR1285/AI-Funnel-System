@@ -706,7 +706,7 @@ describe('Pipeline Graphs via Stub Provider', () => {
       channel: 'whatsapp',
     })
     console.log(
-      `[PIPE recovery-eligible] trace=${JSON.stringify(eligRes.trace.map(t => t.node))} eligible=${eligRes.eligibleForOutreach} status=${eligRes.noShowRecovery?.recovery_status} shouldSend=${eligRes.followUp?.should_send} providerCalls=${capElig.length}`
+      `[PIPE recovery-eligible] trace=${JSON.stringify(eligRes.trace.map(t => t.node))} eligible=${eligRes.eligibleForOutreach} status=${eligRes.noShowRecovery?.recovery_status} policyAllowed=${eligRes.followUpEligibility?.allowed} providerCalls=${capElig.length}`
     )
 
     const capInelig: CapturedCall[] = []
@@ -724,6 +724,9 @@ describe('Pipeline Graphs via Stub Provider', () => {
       `[PIPE recovery-ineligible] trace=${JSON.stringify(ineligRes.trace.map(t => t.node))} eligible=${ineligRes.eligibleForOutreach} status=${ineligRes.noShowRecovery?.recovery_status} hasFollowUp=${Boolean(ineligRes.followUp)} providerCalls=${capInelig.length}`
     )
     assert.equal(eligRes.eligibleForOutreach, true)
+    assert.equal(eligRes.followUp, undefined)
+    assert.equal(eligRes.followUpEligibility?.allowed, true)
     assert.equal(ineligRes.eligibleForOutreach, false)
+    assert.equal(ineligRes.followUpEligibility, undefined)
   })
 })

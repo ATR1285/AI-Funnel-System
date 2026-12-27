@@ -64,6 +64,21 @@ export type CampaignItem = {
   created_at: string
 }
 
+export function summarizeAgentInput(input: unknown): Record<string, unknown> {
+  const value = input && typeof input === 'object' && !Array.isArray(input)
+    ? input as Record<string, unknown>
+    : {}
+  const inputKeys = Object.keys(value).filter(key => /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(key)).slice(0, 40)
+  const summary: Record<string, unknown> = { inputKeys }
+  for (const key of ['channel', 'direction'] as const) {
+    if (typeof value[key] === 'string' && value[key].length <= 40) summary[key] = value[key]
+  }
+  summary.hasLeadId = typeof value.leadId === 'string' && value.leadId.length > 0
+  summary.hasConversationId = typeof value.conversationId === 'string' && value.conversationId.length > 0
+  summary.historyCount = Array.isArray(value.history) ? Math.min(value.history.length, 1000) : 0
+  return summary
+}
+
 export type FollowUpTaskItem = {
   id: string
   workspace_id: string
@@ -442,8 +457,18 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           missedAt: body.missedAt || new Date().toISOString(),
           verifiedNoShow: Boolean(body.verifiedNoShow),
           optedOut: body.optedOut,
+          suppressed: body.suppressed,
+          channelConsent: body.channelConsent,
+          hasConfirmedAppointment: body.hasConfirmedAppointment,
           attemptNumber: body.attemptNumber,
           channel: body.channel === 'email' ? 'email' : 'whatsapp',
+          messagesSentLast24h: body.messagesSentLast24h,
+          maxMessagesPer24h: body.maxMessagesPer24h,
+          currentHourUtc: body.currentHourUtc,
+          quietHoursStartUtc: body.quietHoursStartUtc,
+          quietHoursEndUtc: body.quietHoursEndUtc,
+          ignoreQuietHours: body.ignoreQuietHours,
+          workspaceAutomationEnabled: body.workspaceAutomationEnabled,
         })
         const executionId = await persistPipelineExecution({
           env,
@@ -453,9 +478,13 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           model: ctx.model,
           leadId: body.leadId,
           startedAtMs,
-          status: 'completed',
-          outcome: result.noShowRecovery?.recovery_status ?? 'completed',
-          nextStep: result.noShowRecovery?.recovery_status ?? 'completed',
+          status: result.eligibleForOutreach ? 'completed' : 'blocked',
+          outcome: result.followUpEligibility && !result.followUpEligibility.allowed
+            ? result.followUpEligibility.reasonCode
+            : (result.noShowRecovery?.recovery_status ?? 'completed'),
+          nextStep: result.followUpEligibility && !result.followUpEligibility.allowed
+            ? result.followUpEligibility.reasonCode
+            : (result.noShowRecovery?.recovery_status ?? 'completed'),
           inputTokens: result.totalInputTokens ?? 0,
           outputTokens: result.totalOutputTokens ?? 0,
           validationStatus: 'validated',
@@ -793,7 +822,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
             model: execution.model,
             lead_id: execution.leadId ?? resolvedLeadId ?? null,
             conversation_id: execution.conversationId ?? null,
-            input_summary: body.input ?? {},
+            input_summary: summarizeAgentInput(body.input),
             output_payload: execution.output,
             confidence: execution.confidence,
             input_tokens: execution.inputTokens,
@@ -810,7 +839,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           })
         })
       } else {
-        memoryAgentExecutions.unshift(execution)
+        memoryAgentExecutions.unshift(Object.assign(execution, { inputSummary: summarizeAgentInput(body.input) }))
       }
 
       return c.json({ data: execution }, 201)
@@ -1062,28 +1091,40 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           actor.accessToken,
           `/rest/v1/leads?select=id,opt_out,stage,email_normalized,phone_normalized,whatsapp_number,communication_preferences&workspace_id=eq.${actor.workspaceId}&limit=50`
         ),
-        supabaseServiceRequest<Array<{ value?: string; contact_identifier?: string }>>(
+        supabaseServiceRequest<Array<{ channel?: string; contact_identifier?: string }>>(
           env,
-          `/rest/v1/suppression_list?select=value,contact_identifier&workspace_id=eq.${actor.workspaceId}&limit=500`
-        ).catch(() => []),
+          `/rest/v1/suppression_list?select=channel,contact_identifier&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&limit=500`
+        ),
         channel === 'email'
           ? supabaseServiceRequest<Array<{ email_normalized?: string }>>(
               env,
-              `/rest/v1/email_suppressions?select=email_normalized&workspace_id=eq.${actor.workspaceId}&limit=500`
-            ).catch(() => [])
+              `/rest/v1/email_suppressions?select=email_normalized&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&limit=500`
+            )
           : Promise.resolve([]),
       ])
 
-      const suppressedIdentifiers = new Set<string>()
+      const suppressedIdentifiers = new Map<string, Set<string>>()
       for (const row of suppressionRows) {
-        const raw = (row.contact_identifier ?? row.value ?? '').trim().toLowerCase()
-        if (raw) suppressedIdentifiers.add(raw)
+        const raw = (row.contact_identifier ?? '').trim().toLowerCase()
         const digits = raw.replace(/\D/g, '')
-        if (digits) suppressedIdentifiers.add(digits)
+        const key = row.channel === 'all' ? 'all' : row.channel
+        if (raw && key) {
+          if (!suppressedIdentifiers.has(key)) suppressedIdentifiers.set(key, new Set())
+          suppressedIdentifiers.get(key)!.add(raw)
+          if (digits) suppressedIdentifiers.get(key)!.add(digits)
+        }
       }
+      const isSuppressedIdentifier = (channelKey: 'email' | 'whatsapp', identifier: string) =>
+        Boolean(identifier) && (
+          suppressedIdentifiers.get('all')?.has(identifier) === true ||
+          suppressedIdentifiers.get(channelKey)?.has(identifier) === true
+        )
       for (const row of emailSuppressionRows) {
         const email = (row.email_normalized ?? '').trim().toLowerCase()
-        if (email) suppressedIdentifiers.add(email)
+        if (email) {
+          if (!suppressedIdentifiers.has('email')) suppressedIdentifiers.set('email', new Set())
+          suppressedIdentifiers.get('email')!.add(email)
+        }
       }
 
       const eligibleIds: string[] = []
@@ -1095,9 +1136,8 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
         const waDigits = (l.whatsapp_number ?? '').replace(/\D/g, '')
         const isSuppressed =
           Boolean(prefs.suppressed === true) ||
-          (Boolean(emailNorm) && suppressedIdentifiers.has(emailNorm)) ||
-          (Boolean(phoneDigits) && suppressedIdentifiers.has(phoneDigits)) ||
-          (Boolean(waDigits) && suppressedIdentifiers.has(waDigits))
+          (channel === 'email' && isSuppressedIdentifier('email', emailNorm)) ||
+          (channel === 'whatsapp' && (isSuppressedIdentifier('whatsapp', phoneDigits) || isSuppressedIdentifier('whatsapp', waDigits)))
         const hasConsent =
           channel === 'email'
             ? prefs.email_consent === true

@@ -20,6 +20,102 @@ export interface ScraperEnv {
   PYTHON_BIN?: string
 }
 
+const MAX_RESPONSE_BYTES = 200_000
+const MAX_REDIRECTS = 4
+
+function isBlockedIp(host: string): boolean {
+  const value = host.replace(/^\[|\]$/g, '').toLowerCase()
+  if (value.includes(':')) {
+    const unbracketed = value.replace(/^\[|\]$/g, '')
+    if (unbracketed === '::' || unbracketed === '::1' ||
+        /^(fc|fd)/.test(unbracketed) || /^fe[89ab]/.test(unbracketed) ||
+        /^(ff|2001:db8:|2002:)/.test(unbracketed)) return true
+    const mapped = unbracketed.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/)
+    if (mapped) return isBlockedIp(mapped[1])
+    const [leftRaw, rightRaw = ''] = unbracketed.split('::')
+    const left = leftRaw ? leftRaw.split(':') : []
+    const right = rightRaw ? rightRaw.split(':') : []
+    const words = [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right]
+    if (words.length === 8 && words.slice(0, 5).every(word => Number.parseInt(word || '0', 16) === 0)) {
+      const mapped = Number.parseInt(words[5] || '0', 16) === 0xffff
+      const compatible = Number.parseInt(words[5] || '0', 16) === 0
+      if (mapped || compatible) {
+        const high = Number.parseInt(words[6] || '0', 16)
+        const low = Number.parseInt(words[7] || '0', 16)
+        return isBlockedIp(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`)
+      }
+    }
+    return false
+  }
+  const parts = value.split('.').map(Number)
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false
+  const [a, b] = parts
+  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19)) ||
+    (a === 192 && b === 0) || (a === 192 && b === 2) ||
+    (a === 192 && b === 88 && parts[2] === 99) ||
+    (a === 198 && b === 51 && parts[2] === 100) ||
+    (a === 203 && b === 0 && parts[2] === 113) ||
+    a >= 224
+}
+
+async function validateScrapeUrl(raw: string): Promise<URL> {
+  let url: URL
+  try { url = new URL(raw) } catch { throw new Error('Invalid website URL.') }
+  if (url.protocol !== 'https:') throw new Error('Only HTTPS website URLs are allowed.')
+  if (url.username || url.password) throw new Error('Website URLs cannot contain credentials.')
+  const host = url.hostname.toLowerCase().replace(/\.$/, '')
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') ||
+      host === 'metadata.google.internal' || host === 'metadata' || isBlockedIp(host)) {
+    throw new Error('Private or metadata website targets are not allowed.')
+  }
+  const proc = globalThis as { process?: { getBuiltinModule?: (id: string) => any } }
+  const dns = proc.process?.getBuiltinModule?.('node:dns/promises') as { lookup?: (host: string, opts: { all: true }) => Promise<Array<{ address: string }>> } | undefined
+  if (dns?.lookup && !/^[\d.:a-f]+$/i.test(host)) {
+    const addresses = await dns.lookup(host, { all: true })
+    if (!addresses.length || addresses.some(({ address }) => isBlockedIp(address))) {
+      throw new Error('Website hostname resolves to a private or metadata address.')
+    }
+  }
+  return url
+}
+
+async function readBodyCapped(response: Response): Promise<string> {
+  const declared = Number(response.headers.get('content-length') ?? 0)
+  if (declared > MAX_RESPONSE_BYTES) throw new Error('Website response exceeds the size limit.')
+  if (!response.body) return ''
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > MAX_RESPONSE_BYTES) {
+      await reader.cancel()
+      throw new Error('Website response exceeds the size limit.')
+    }
+    chunks.push(value)
+  }
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength }
+  return new TextDecoder().decode(bytes)
+}
+
+async function safeFetch(rawUrl: string, timeoutMs: number): Promise<{ response: Response; url: string }> {
+  let url = await validateScrapeUrl(rawUrl)
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs), headers: { 'User-Agent': 'BuildicyBot/1.0' } })
+    if (![301, 302, 303, 307, 308].includes(response.status)) return { response, url: url.toString() }
+    const location = response.headers.get('location')
+    if (!location || hop === MAX_REDIRECTS) throw new Error('Website redirect limit exceeded.')
+    url = await validateScrapeUrl(new URL(location, url).toString())
+  }
+  throw new Error('Website redirect limit exceeded.')
+}
+
 function decodeHtmlEntities(raw: string): string {
   return raw
     .replace(/&amp;/gi, '&')
@@ -94,81 +190,13 @@ function extractTextFromHtml(
   }
 }
 
-async function runPythonScrapfly(url: string, env: ScraperEnv): Promise<WebsiteScrapeResult | null> {
-  try {
-    const getBuiltinModule = (globalThis as { process?: { getBuiltinModule?: (id: string) => any } }).process?.getBuiltinModule
-    if (typeof getBuiltinModule !== 'function') return null
-    const cp = getBuiltinModule('node:child_process') as {
-      spawnSync: (cmd: string, args: string[], opts: Record<string, unknown>) => { status: number | null; stdout: string; stderr: string }
-    } | undefined
-    const path = getBuiltinModule('node:path') as { dirname: (p: string) => string; resolve: (...parts: string[]) => string } | undefined
-    const urlMod = getBuiltinModule('node:url') as { fileURLToPath: (u: string) => string } | undefined
-    const fs = getBuiltinModule('node:fs') as { existsSync: (p: string) => boolean } | undefined
-    if (!cp || !path || !urlMod || !fs) return null
-
-    const here = path.dirname(urlMod.fileURLToPath(import.meta.url))
-    const scriptPath = path.resolve(here, '..', 'scripts', 'scrape_website.py')
-    if (!fs.existsSync(scriptPath)) return null
-
-    const pythonBins = [env.PYTHON_BIN, 'python', 'python3'].filter(Boolean) as string[]
-    for (const bin of pythonBins) {
-      const proc = cp.spawnSync(bin, [scriptPath], {
-        input: JSON.stringify({ url }),
-        encoding: 'utf8',
-        timeout: 18000,
-        env: {
-          ...process.env,
-          ...(env.SCRAPFLY_API_KEY ? { SCRAPFLY_API_KEY: env.SCRAPFLY_API_KEY } : {}),
-        },
-      })
-      if (proc.status === 0 && proc.stdout?.trim()) {
-        const parsed = JSON.parse(proc.stdout.trim()) as {
-          ok?: boolean
-          url?: string
-          engine?: WebsiteScrapeResult['engine']
-          scrapfly_installed?: boolean
-          site_name?: string
-          title?: string
-          description?: string
-          headings?: string[]
-          text?: string
-          emails?: string[]
-          phones?: string[]
-          booking_links?: string[]
-          structured_data?: Array<Record<string, unknown>>
-          error?: string
-        }
-        return {
-          ok: Boolean(parsed.ok),
-          url: parsed.url || url,
-          engine: parsed.engine ?? 'scrapfly_local_fallback',
-          scrapflyInstalled: Boolean(parsed.scrapfly_installed),
-          siteName: parsed.site_name ?? '',
-          title: parsed.title ?? '',
-          description: parsed.description ?? '',
-          headings: Array.isArray(parsed.headings) ? parsed.headings : [],
-          text: parsed.text ?? '',
-          emails: Array.isArray(parsed.emails) ? parsed.emails : [],
-          phones: Array.isArray(parsed.phones) ? parsed.phones : [],
-          bookingLinks: Array.isArray(parsed.booking_links) ? parsed.booking_links : [],
-          structuredData: Array.isArray(parsed.structured_data) ? parsed.structured_data : [],
-          error: parsed.error,
-        }
-      }
-    }
-  } catch {
-    // Fall through to HTTP fetch / Scrapfly REST API
-  }
-  return null
-}
-
 async function runEdgeScrapflyOrFetch(url: string, env: ScraperEnv): Promise<WebsiteScrapeResult> {
   if (env.SCRAPFLY_API_KEY) {
     try {
       const endpoint = `https://api.scrapfly.io/scrape?key=${encodeURIComponent(env.SCRAPFLY_API_KEY)}&url=${encodeURIComponent(url)}&asp=true&render_js=true`
-      const res = await fetch(endpoint, { signal: AbortSignal.timeout(15000) })
+      const res = await fetch(endpoint, { redirect: 'error', signal: AbortSignal.timeout(15000) })
       if (res.ok) {
-        const payload = await res.json() as { result?: { content?: string } }
+        const payload = JSON.parse(await readBodyCapped(res)) as { result?: { content?: string } }
         const html = payload.result?.content ?? ''
         const parsed = extractTextFromHtml(html)
         return {
@@ -185,13 +213,14 @@ async function runEdgeScrapflyOrFetch(url: string, env: ScraperEnv): Promise<Web
   }
 
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { 'User-Agent': 'BuildicyBot/1.0' } })
+    const { response: res, url: finalUrl } = await safeFetch(url, 8000)
     if (res.ok) {
-      const html = (await res.text()).slice(0, 200000)
+      if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('text/html')) throw new Error('Website response is not HTML.')
+      const html = await readBodyCapped(res)
       const parsed = extractTextFromHtml(html)
       return {
         ok: true,
-        url,
+        url: finalUrl,
         engine: 'http_fallback',
         scrapflyInstalled: false,
         ...parsed,
@@ -234,8 +263,11 @@ async function runEdgeScrapflyOrFetch(url: string, env: ScraperEnv): Promise<Web
 }
 
 export async function scrapeWebsiteContent(url: string, env: ScraperEnv = {}): Promise<WebsiteScrapeResult> {
-  const pyResult = await runPythonScrapfly(url, env)
-  if (pyResult && pyResult.ok) return pyResult
+  try {
+    await validateScrapeUrl(url)
+  } catch (err) {
+    return { ok: false, url, engine: 'fallback_preview', scrapflyInstalled: false, siteName: '', title: '', description: '', headings: [], text: '', emails: [], phones: [], bookingLinks: [], structuredData: [], error: err instanceof Error ? err.message : 'Invalid website URL.' }
+  }
 
   const edgeResult = await runEdgeScrapflyOrFetch(url, env)
   if (edgeResult.ok) return edgeResult
@@ -248,7 +280,7 @@ export async function scrapeWebsiteContent(url: string, env: ScraperEnv = {}): P
     ok: false,
     url,
     engine: 'fallback_preview',
-    scrapflyInstalled: pyResult?.scrapflyInstalled ?? false,
+    scrapflyInstalled: false,
     siteName: hostname,
     title: hostname,
     description: `Website ${url} queued for extraction.`,
@@ -258,6 +290,6 @@ export async function scrapeWebsiteContent(url: string, env: ScraperEnv = {}): P
     phones: [],
     bookingLinks: [],
     structuredData: [],
-    error: pyResult?.error ?? edgeResult.error,
+    error: edgeResult.error,
   }
 }

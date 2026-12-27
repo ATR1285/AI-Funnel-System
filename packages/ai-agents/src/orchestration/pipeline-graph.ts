@@ -684,14 +684,25 @@ export interface RecoveryPipelineInput {
   missedAt: string
   verifiedNoShow: boolean
   optedOut?: boolean
+  suppressed?: boolean
+  channelConsent?: boolean
+  hasConfirmedAppointment?: boolean
   attemptNumber?: number
   channel?: 'whatsapp' | 'email'
+  messagesSentLast24h?: number
+  maxMessagesPer24h?: number
+  currentHourUtc?: number
+  quietHoursStartUtc?: number
+  quietHoursEndUtc?: number
+  ignoreQuietHours?: boolean
+  workspaceAutomationEnabled?: boolean
 }
 
 export interface RecoveryPipelineResult {
   orchestrationEngine: 'langgraph'
   noShowRecovery?: NoShowRecoveryOutput
   followUp?: FollowUpStrategyOutput
+  followUpEligibility?: PolicyDecision<FollowUpPolicyReasonCode>
   eligibleForOutreach: boolean
   trace: AgentTraceStep[]
   totalInputTokens: number
@@ -703,6 +714,7 @@ const RecoveryPipelineAnnotation = Annotation.Root({
   input: Annotation<RecoveryPipelineInput>,
   noShowRecovery: Annotation<NoShowRecoveryOutput | undefined>,
   followUp: Annotation<FollowUpStrategyOutput | undefined>,
+  followUpEligibility: Annotation<PolicyDecision<FollowUpPolicyReasonCode> | undefined>,
   totalInputTokens: Annotation<number>({
     reducer: (prev, next) => prev + next,
     default: () => 0,
@@ -745,34 +757,42 @@ function buildRecoveryPipelineGraph() {
         trace: [{ node: 'no-show-recovery', status: 'completed' as const, detail: `status=${res.output.recovery_status}` }],
       }
     })
-    .addNode('follow_up_strategy', async (state: RecoveryState) => {
-      const followInput = {
-        leadName: state.input.leadName,
-        stage: 'NO_SHOW',
-        hoursSinceLastReply: 24,
-        channel: state.input.channel ?? ('whatsapp' as const),
+    .addNode('recovery_eligibility_gate', (state: RecoveryState) => {
+      const recommendedChannel = state.noShowRecovery?.recommended_channel ?? state.input.channel ?? 'whatsapp'
+      const attemptNumber = state.input.attemptNumber ?? 1
+      const decision = canProceedToFollowUp({
+        channel: recommendedChannel,
         optedOut: Boolean(state.input.optedOut),
-        hasConfirmedAppointment: false,
-        attemptsSoFar: state.input.attemptNumber ?? 1,
-      }
-      const calibratedCtx = withCalibratedThinking('follow-up-strategy', state.ctx, followInput, 1)
-      assertAgentPolicy('follow-up-strategy', calibratedCtx, { optedOut: state.input.optedOut })
-      const res = await runFollowUpStrategyAgent(calibratedCtx, followInput)
+        suppressed: Boolean(state.input.suppressed),
+        hasConsent: state.input.channelConsent,
+        hasConfirmedAppointment: Boolean(state.input.hasConfirmedAppointment),
+        messagesSentLast24h: state.input.messagesSentLast24h,
+        maxMessagesPer24h: state.input.maxMessagesPer24h,
+        attemptsSoFar: Math.max(0, attemptNumber - 1),
+        maxAttempts: 3,
+        currentHourUtc: state.input.currentHourUtc,
+        quietHoursStartUtc: state.input.quietHoursStartUtc,
+        quietHoursEndUtc: state.input.quietHoursEndUtc,
+        ignoreQuietHours: state.input.ignoreQuietHours,
+        workspaceAutomationEnabled: state.input.workspaceAutomationEnabled,
+      })
       return {
-        followUp: res.output,
-        totalInputTokens: res.inputTokens,
-        totalOutputTokens: res.outputTokens,
-        trace: [{ node: 'follow-up-strategy', status: 'completed' as const, detail: `delay=${res.output.delay_minutes}m` }],
+        followUpEligibility: decision,
+        trace: [{
+          node: 'recovery_eligibility_gate',
+          status: 'completed' as const,
+          detail: `allowed=${decision.allowed} (${decision.reasonCode}) channel=${recommendedChannel}`,
+        }],
       }
     })
     .addEdge(START, 'policy_guard')
     .addEdge('policy_guard', 'no_show_recovery')
     .addConditionalEdges(
       'no_show_recovery',
-      (state: RecoveryState) => (state.noShowRecovery?.eligible ? 'follow_up_strategy' : END),
-      { follow_up_strategy: 'follow_up_strategy', [END]: END }
+      (state: RecoveryState) => (state.noShowRecovery?.eligible ? 'recovery_eligibility_gate' : END),
+      { recovery_eligibility_gate: 'recovery_eligibility_gate', [END]: END }
     )
-    .addEdge('follow_up_strategy', END)
+    .addEdge('recovery_eligibility_gate', END)
     .compile()
 }
 
@@ -872,6 +892,7 @@ export async function runRecoveryPipelineGraph(
     input,
     noShowRecovery: undefined,
     followUp: undefined,
+    followUpEligibility: undefined,
     totalInputTokens: 0,
     totalOutputTokens: 0,
     trace: [],
@@ -881,7 +902,8 @@ export async function runRecoveryPipelineGraph(
     orchestrationEngine: 'langgraph',
     noShowRecovery: finalState.noShowRecovery,
     followUp: finalState.followUp,
-    eligibleForOutreach: Boolean(finalState.noShowRecovery?.eligible),
+    followUpEligibility: finalState.followUpEligibility,
+    eligibleForOutreach: Boolean(finalState.noShowRecovery?.eligible && finalState.followUpEligibility?.allowed),
     trace: finalState.trace,
     totalInputTokens: finalState.totalInputTokens,
     totalOutputTokens: finalState.totalOutputTokens,

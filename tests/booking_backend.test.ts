@@ -135,7 +135,7 @@ test('Booking Config, Availability, Overlap Prevention, Lifecycle, History & Adm
   const createdApt = (await createRes.json()) as { data: { id: string; status: string } }
   assert.equal(createdApt.data.status, 'PENDING')
 
-  // 3. Concurrent/overlapping booking is rejected with 409
+  // 3. An overlapping request for the same valid slot is rejected with 409.
   const overlapRes = await app.request(
     '/api/v1/appointments',
     {
@@ -145,8 +145,8 @@ test('Booking Config, Availability, Overlap Prevention, Lifecycle, History & Adm
         lead_id: 'lead-re-1',
         title: 'Overlapping Consultation',
         appointment_type: 'consultation',
-        start_time: new Date(targetStart.getTime() + 10 * 60_000).toISOString(),
-        end_time: new Date(targetEnd.getTime() + 10 * 60_000).toISOString(),
+        start_time: targetStart.toISOString(),
+        end_time: targetEnd.toISOString(),
         timezone: 'UTC',
         booking_mode: 'manual',
       }),
