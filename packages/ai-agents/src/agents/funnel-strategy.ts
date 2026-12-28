@@ -6,19 +6,19 @@ import { assertAgentPolicy, sanitizeUntrustedText } from '../policies/guardrails
 import type { AgentContext } from '../types.ts'
 
 export const funnelStrategyInputSchema = z.object({
-  objective: z.string().min(2),
+  objective: z.string().trim().min(2).max(1000),
   direction: z.enum(['inbound', 'outbound']),
   channel: z.enum(['web_form', 'web_chat', 'whatsapp', 'instagram', 'messenger', 'meta_lead_ads', 'email', 'multi']).default('whatsapp'),
-  industry: z.string().default('General Business'),
+  industry: z.string().trim().max(160).default('General Business'),
 })
 
 export const funnelStrategyOutputSchema = z.object({
-  suggested_name: z.string(),
-  headline: z.string(),
-  description: z.string(),
-  qualification_questions: z.array(z.string()).min(1),
-  follow_up_strategy: z.string(),
-  handover_trigger: z.string(),
+  suggested_name: z.string().min(1).max(160),
+  headline: z.string().min(1).max(240),
+  description: z.string().min(1).max(2000),
+  qualification_questions: z.array(z.string().min(1).max(300)).min(1).max(12),
+  follow_up_strategy: z.string().min(1).max(2000),
+  handover_trigger: z.string().min(1).max(1000),
   requires_client_approval: z.boolean(),
   confidence: z.number().min(0).max(1),
 })

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { assertAgentPolicy } from '../policies/guardrails.ts'
 import type { AgentContext } from '../types.ts'
 
 export const bookingAssistantInputSchema = z.object({
@@ -10,7 +11,7 @@ export const bookingAssistantInputSchema = z.object({
 })
 
 export const bookingAssistantOutputSchema = z.object({
-  action: z.enum(['offer_slots', 'create_confirmed_booking', 'create_pending_request', 'request_preferred_time']),
+  action: z.enum(['offer_slots', 'create_pending_request', 'request_preferred_time']),
   booking_status_to_set: z.enum(['pending']).optional(),
   recommended_slot: z.string().optional(),
   reply_text: z.string(),
@@ -26,6 +27,7 @@ export async function runBookingAssistantAgent(
   ctx: AgentContext,
   rawInput: BookingAssistantInput
 ): Promise<{ output: BookingAssistantOutput; validationStatus: 'validated' | 'fallback'; inputTokens: number; outputTokens: number }> {
+  assertAgentPolicy('booking-assistant', ctx)
   const input = bookingAssistantInputSchema.parse(rawInput)
   const businessName = ctx.businessDna?.business_profile.business_name ?? 'our team'
 

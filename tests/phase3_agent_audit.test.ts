@@ -9,6 +9,11 @@ import {
   runOnboardingPipelineGraph,
   runRecoveryPipelineGraph,
   assertAgentPolicy,
+  runBookingAssistantAgent,
+  bookingAssistantOutputSchema,
+  funnelStrategyInputSchema,
+  runFollowUpStrategyAgent,
+  runNoShowRecoveryAgent,
   type AgentContext,
 } from '../packages/ai-agents/src/index.ts'
 import { generateValidated, type AIProvider, type GenerateRequest } from '../packages/ai-core/src/index.ts'
@@ -73,6 +78,88 @@ test('Phase 3 Audit — Registry inventory: 8 agents registered (AI Receptionist
   assert.ok(names.includes('no-show-recovery'))
   assert.equal((names as string[]).includes('ai-receptionist'), false)
   assert.equal(getAgentRegistry().find(a => a.name === 'lead-scoring')?.requiresApprovedDna, true)
+})
+
+test('Agent hardening: booking policy is enforced, confirmed action is unavailable, and funnel inputs are bounded', async () => {
+  await assert.rejects(
+    () => runBookingAssistantAgent({ ...baseCtx, dnaApproved: false }, {
+      leadName: 'Marcus',
+      bookingMode: 'manual',
+    }),
+    (error: unknown) => Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'DNA_UNAPPROVED')
+  )
+  assert.equal(bookingAssistantOutputSchema.safeParse({
+    action: 'create_confirmed_booking',
+    reply_text: 'Confirmed',
+    offered_slots: [],
+    requires_human_confirmation: false,
+    confidence: 1,
+  }).success, false)
+  assert.equal(funnelStrategyInputSchema.safeParse({
+    objective: 'x'.repeat(1001),
+    direction: 'inbound',
+  }).success, false)
+  assert.equal(funnelStrategyInputSchema.safeParse({
+    objective: 'Qualify leads',
+    direction: 'inbound',
+    industry: 'x'.repeat(161),
+  }).success, false)
+})
+
+test('Agent hardening: model-generated blocked outreach has no sendable message body', async () => {
+  const provider: AIProvider = {
+    code: 'mock-blocked-outreach',
+    capabilities: () => ({ structuredOutput: true, toolCalling: false }),
+    async generate<T>(req: GenerateRequest<T>) {
+      const isRecovery = req.systemPrompt.includes('No-Show Recovery Agent')
+      const output = isRecovery
+        ? {
+            eligible: false,
+            suppression_reason: 'suppressed',
+            recovery_status: 'suppressed',
+            recommended_channel: 'whatsapp',
+            message_body: 'This must be cleared.',
+            offer_reschedule: true,
+            confidence: 0.9,
+          }
+        : {
+            should_send: false,
+            stop_reason: 'suppressed',
+            recommended_channel: 'whatsapp',
+            delay_minutes: 0,
+            message_body: 'This must be cleared.',
+            confidence: 0.9,
+          }
+      return {
+        output: req.outputSchema.parse(output),
+        provider: 'mock-blocked-outreach',
+        model: req.model,
+        inputTokens: 1,
+        outputTokens: 1,
+        latencyMs: 1,
+      }
+    },
+  }
+  const ctx = { ...baseCtx, provider }
+  const followUp = await runFollowUpStrategyAgent(ctx, {
+    leadName: 'Marcus',
+    stage: 'QUALIFIED',
+    channel: 'whatsapp',
+    attemptsSoFar: 0,
+  })
+  assert.equal(followUp.output.should_send, false)
+  assert.equal(followUp.output.message_body, '')
+
+  const recovery = await runNoShowRecoveryAgent(ctx, {
+    leadName: 'Marcus',
+    missedAt: new Date().toISOString(),
+    verifiedNoShow: true,
+    optedOut: false,
+    attemptNumber: 1,
+  })
+  assert.equal(recovery.output.eligible, false)
+  assert.equal(recovery.output.offer_reschedule, false)
+  assert.equal(recovery.output.message_body, '')
 })
 
 test('Lead scoring rejects caller-supplied evaluation and uses supported engagement signals', async () => {

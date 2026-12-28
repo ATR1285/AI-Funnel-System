@@ -438,14 +438,23 @@ export async function evaluateLeadWithBusinessDna(params: {
       })
 
       // Hard guardrail: AI cannot override a deterministic budget/disqualifier rejection
+      // or mark a low-confidence result as qualified without human review.
+      const lowConfidenceQualified =
+        aiRes.output.qualification_status === 'qualified' && aiRes.output.confidence < 0.65
       const guardedStatus: QualificationStatus =
-        disqHit || budgetDisqualified ? 'disqualified' : aiRes.output.qualification_status
+        disqHit || budgetDisqualified
+          ? 'disqualified'
+          : lowConfidenceQualified
+            ? 'needs_human_review'
+            : aiRes.output.qualification_status
 
       status = guardedStatus
       finalScore = guardedStatus === 'disqualified' ? Math.min(aiRes.output.score, 40) : aiRes.output.score
       finalBreakdown = aiRes.output.score_breakdown
       confidence = aiRes.output.confidence
-      finalReasons = aiRes.output.reasons
+      finalReasons = lowConfidenceQualified
+        ? [...aiRes.output.reasons, 'Confidence below 0.65 threshold; routed to human review.']
+        : aiRes.output.reasons
       finalMissing = aiRes.output.missing_information
       finalSummary = aiRes.output.reasoning_summary
       usedProvider = params.provider.code

@@ -15,6 +15,7 @@ import {
   memoryEmailTemplates,
   outboundEmailSendSchema,
   upsertEmailChannelConfig,
+  verifyEmailUnsubscribeToken,
   verifyEmailWebhookSignature,
   type EmailChannelEnv,
   type EmailMessageRecord,
@@ -23,6 +24,10 @@ import {
 } from './email-channel.ts'
 import { getRequestId, logEvent } from './logger.ts'
 import { persistWorkspaceNotification, type WorkspaceNotificationRecord } from './notification-service.ts'
+import { classifyOptOutIntent } from '../../packages/automations/src/index.ts'
+import { persistOptOut } from './opt-out-persistence.ts'
+import type { DemoSuppressionItem } from './opt-out-persistence.ts'
+import type { ScheduledActionRecord } from './scheduler.ts'
 import { configured, supabaseRequest, supabaseServiceRequest } from './supabase.ts'
 import { ingestWorkflowEvent } from './workflow-engine.ts'
 
@@ -36,6 +41,8 @@ export type EmailRouteDeps<TEnv extends EmailChannelEnv> = {
   errorResponse: (c: any, error: unknown) => Response
   memoryLeads: Array<Record<string, any>>
   memoryConversations: Array<Record<string, any>>
+  memorySuppressions: DemoSuppressionItem[]
+  memoryScheduledActions: ScheduledActionRecord[]
   memoryNotifications: WorkspaceNotificationRecord[]
   memoryDna: Record<string, MemoryDnaProfileRecord>
   memoryDnaVersions: Record<string, MemoryDnaVersionRecord[]>
@@ -275,8 +282,12 @@ export function createEmailRoutes<TEnv extends EmailChannelEnv>(deps: EmailRoute
     const env = deps.localEnv(c.env)
     const workspaceId = c.req.query('workspace_id')
     const email = c.req.query('email')
+    const token = c.req.query('token')
     if (!workspaceId || !email) {
       return c.json({ error: { code: 'VALIDATION_ERROR', message: 'workspace_id and email are required.' } }, 422)
+    }
+    if (!verifyEmailUnsubscribeToken(env, workspaceId, email, token)) {
+      return c.json({ error: { code: 'INVALID_UNSUBSCRIBE_TOKEN', message: 'Invalid or missing unsubscribe signature.' } }, 403)
     }
     try {
       const item = await addEmailSuppression(env, workspaceId, email, 'unsubscribe', 'unsubscribe_link')
@@ -317,6 +328,11 @@ export function createEmailRoutes<TEnv extends EmailChannelEnv>(deps: EmailRoute
     const fromEmail = payload.from_email.toLowerCase()
     const toEmail = payload.to_email.toLowerCase()
     const now = new Date().toISOString()
+    const optOutClassification = classifyOptOutIntent(payload.text)
+    const shouldPersistOptOut =
+      optOutClassification.detected &&
+      optOutClassification.confidence === 'high' &&
+      optOutClassification.scope !== 'none'
 
     try {
       let workspaceId = payload.workspace_id
@@ -379,7 +395,7 @@ export function createEmailRoutes<TEnv extends EmailChannelEnv>(deps: EmailRoute
             crm_sync_status: 'synced',
           }
           deps.memoryLeads.unshift(lead)
-          if (deps.autoQualifyLead) {
+          if (!shouldPersistOptOut && deps.autoQualifyLead) {
             await deps.autoQualifyLead(env, workspaceId, {
               leadId,
               name: leadName,
@@ -416,7 +432,7 @@ export function createEmailRoutes<TEnv extends EmailChannelEnv>(deps: EmailRoute
           })
           leadId = createdLead[0]?.id ? String(createdLead[0].id) : null
           resolvedLeadRecord = createdLead[0]
-          if (leadId && deps.autoQualifyLead) {
+          if (leadId && !shouldPersistOptOut && deps.autoQualifyLead) {
             await deps.autoQualifyLead(env, workspaceId, {
               leadId,
               name: leadName,
@@ -424,6 +440,43 @@ export function createEmailRoutes<TEnv extends EmailChannelEnv>(deps: EmailRoute
               serviceInquiry: `${payload.subject}: ${payload.text.slice(0, 400)}`,
             }).catch(() => {})
           }
+        }
+      }
+
+      if (shouldPersistOptOut && optOutClassification.scope !== 'none') {
+        if (!leadId) {
+          return c.json({ error: { code: 'OPT_OUT_LEAD_UNAVAILABLE', message: 'Could not safely persist the email opt-out.' } }, 503)
+        }
+        const optOutResult = await persistOptOut(env, {
+          workspaceId,
+          leadId,
+          scope: optOutClassification.scope,
+          reason: optOutClassification.reason,
+          source: 'email_inbound',
+          providerMessageId: payload.message_id,
+          email: fromEmail,
+          phone: resolvedLeadRecord?.phone ?? resolvedLeadRecord?.phone_normalized,
+          demoStores: {
+            memoryLeads: deps.memoryLeads,
+            memorySuppressions: deps.memorySuppressions,
+            memoryEmailSuppressions,
+            memoryScheduledActions: deps.memoryScheduledActions,
+          },
+        })
+        if (!optOutResult.success) {
+          logEvent('error', 'email_inbound_opt_out_persistence_failed', {
+            requestId: getRequestId(c),
+            workspaceId,
+            leadId,
+            failedStep: optOutResult.failedStep,
+            errorCode: optOutResult.errorCode,
+          })
+          return c.json({
+            error: {
+              code: optOutResult.errorCode ?? 'OPT_OUT_PERSISTENCE_FAILED',
+              message: 'Could not safely persist the email communication preference.',
+            },
+          }, 503)
         }
       }
 

@@ -227,6 +227,71 @@ test('API: CRM sync pushes canonical lead record to connected CRM adapters', asy
   assert.equal(syncData.payload.stage, 'APPOINTMENT_BOOKED')
 })
 
+test('API: live CRM sync loads its lead from Supabase rather than demo memory', async () => {
+  const originalFetch = globalThis.fetch
+  const requestedLeadPaths: string[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input))
+    const path = url.pathname
+    let payload: unknown = []
+    if (path === '/auth/v1/user') {
+      payload = { id: 'live-user-1' }
+    } else if (path === '/rest/v1/workspace_memberships') {
+      payload = [{
+        workspace_id: 'live-workspace-1',
+        role_id: 'live-role-1',
+        status: 'active',
+        roles: { code: 'workspace_owner' },
+        workspaces: { status: 'active' },
+      }]
+    } else if (path === '/rest/v1/workspace_modules') {
+      payload = [{ enabled: true }]
+    } else if (path === '/rest/v1/role_permissions') {
+      payload = [{ permission_code: 'leads.manage' }]
+    } else if (path === '/rest/v1/leads') {
+      requestedLeadPaths.push(url.pathname + url.search)
+      payload = [{
+        id: 'live-lead-not-in-memory',
+        workspace_id: 'live-workspace-1',
+        name: 'Live Supabase Lead',
+        email: 'live@example.com',
+        stage: 'QUALIFIED',
+        recovery_score: 84,
+        recovery_priority: 'Hot',
+      }]
+    } else if (path === '/rest/v1/crm_sync_logs') {
+      payload = []
+    }
+    return new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } })
+  }) as typeof fetch
+
+  try {
+    const res = await app.request('/api/v1/crm/sync/live-lead-not-in-memory', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer live-access-token',
+        'X-Workspace-Id': 'live-workspace-1',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ provider: 'all_connected' }),
+    }, {
+      DEMO_MODE: 'false',
+      SUPABASE_URL: 'https://mock-live.supabase.co',
+      SUPABASE_ANON_KEY: 'mock-anon',
+      SUPABASE_SERVICE_ROLE_KEY: 'mock-service',
+    })
+    assert.equal(res.status, 200)
+    const json = await res.json() as { data: { lead_id: string; payload: { name: string } } }
+    assert.equal(json.data.lead_id, 'live-lead-not-in-memory')
+    assert.equal(json.data.payload.name, 'Live Supabase Lead')
+    assert.equal(requestedLeadPaths.length, 1)
+    assert.match(requestedLeadPaths[0], /id=eq\.live-lead-not-in-memory/)
+    assert.match(requestedLeadPaths[0], /workspace_id=eq\.live-workspace-1/)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test('API: analytics endpoints return leakage map, agent accountability scorecard, and recovery ROI', async () => {
   const [leakageRes, agentsRes, roiRes] = await Promise.all([
     request('/analytics/leakage-map'),

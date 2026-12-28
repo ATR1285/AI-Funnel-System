@@ -636,7 +636,7 @@ function buildOnboardingPipelineGraph() {
     .addNode('business_analysis', async (state: OnboardingState) => {
       const analysisInput: BusinessAnalysisInput = {
         businessName: state.input.businessName,
-        industry: state.input.industry ?? 'General Business',
+        industry: state.analysis?.industry || state.input.industry || 'General Business',
         websiteUrl: state.input.websiteUrl,
         websiteText: state.input.websiteText ?? '',
         documentTexts: state.input.documentTexts ?? [],
@@ -654,7 +654,7 @@ function buildOnboardingPipelineGraph() {
         objective: state.input.funnelObjective ?? 'Capture and qualify inbound enquiries',
         direction: state.input.funnelDirection ?? 'inbound',
         channel: state.input.funnelChannel ?? 'whatsapp',
-        industry: state.input.industry ?? 'General Business',
+        industry: state.analysis?.industry || state.input.industry || 'General Business',
       }
       const calibratedCtx = withCalibratedThinking('funnel-strategy', state.ctx, funnelInput, 1)
       assertAgentPolicy('funnel-strategy', calibratedCtx)

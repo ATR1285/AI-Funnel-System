@@ -2157,6 +2157,24 @@ export function ClientPortal({
                       <option value="select">Dropdown</option>
                       <option value="checkbox">Checkbox</option>
                     </select>
+                    {!['name', 'email', 'phone', 'service', 'consent'].includes(f.key) && (
+                      <select
+                        aria-label="Field purpose"
+                        value={['budget', 'timeline', 'location', 'financing_status'].includes(f.key) ? f.key : 'custom'}
+                        onChange={e => {
+                          const chosen = e.target.value
+                          const nextKey = chosen === 'custom' ? `field_${i}` : chosen
+                          setNewFunnelFields(prev => prev.map((x, idx) => idx === i ? { ...x, key: nextKey } : x))
+                        }}
+                        style={{ padding: '5px 8px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px' }}
+                      >
+                        <option value="custom">Custom</option>
+                        <option value="budget">Budget</option>
+                        <option value="timeline">Timeline</option>
+                        <option value="location">Location</option>
+                        <option value="financing_status">Financing</option>
+                      </select>
+                    )}
                     <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', cursor: 'pointer' }}>
                       <input type="checkbox" checked={f.required} onChange={e => setNewFunnelFields(prev => prev.map((x, idx) => idx === i ? { ...x, required: e.target.checked } : x))} />
                       Required

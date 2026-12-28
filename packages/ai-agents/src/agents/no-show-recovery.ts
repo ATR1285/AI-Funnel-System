@@ -104,8 +104,11 @@ export async function runNoShowRecoveryAgent(
         maxRetries: 1,
         thinking: ctx.thinkingProfile ?? resolveAgentThinkingProfile('no-show-recovery', ctx, input),
       })
+      const allowed = res.output.eligible && res.output.recovery_status === 'scheduled'
       return {
-        output: res.output,
+        output: allowed
+          ? res.output
+          : { ...res.output, eligible: false, message_body: '', offer_reschedule: false },
         validationStatus: 'validated',
         inputTokens: res.inputTokens ?? 0,
         outputTokens: res.outputTokens ?? 0,

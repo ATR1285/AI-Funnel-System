@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { createEmailUnsubscribeToken, memoryEmailSuppressions } from '../worker/src/email-channel.ts'
+import { memorySuppressions } from '../worker/src/platform-routes.ts'
 import test from 'node:test'
 import app from '../worker/src/app.ts'
 
@@ -78,6 +80,55 @@ test('Email Channel: Config, Templates, Inbound-to-Lead, Outbound, Bounce, and S
   const inDupJson = (await inDup.json()) as { data: { deduplicated: boolean } }
   assert.equal(inDupJson.data.deduplicated, true)
 
+  // Inbound email opt-outs are persisted before a message is acknowledged.
+  const optOutEmail = `optout-${Date.now()}@example.com`
+  const optOutMessageId = `msg-optout-${Date.now()}`
+  const optOutInboundRes = await app.request(
+    '/api/v1/webhooks/email/inbound',
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        workspace_id: WORKSPACE_ID,
+        from_email: optOutEmail,
+        from_name: 'Opt Out Prospect',
+        to_email: 'intake@prestigerealty.test',
+        subject: 'Preference',
+        text: 'Please stop emailing me.',
+        message_id: optOutMessageId,
+      }),
+    },
+    DEMO_ENV
+  )
+  assert.equal(optOutInboundRes.status, 201)
+  const optOutInbound = await optOutInboundRes.json() as { data: { lead_id: string } }
+  assert.ok(memoryEmailSuppressions.some(item =>
+    item.workspace_id === WORKSPACE_ID &&
+    item.email_normalized === optOutEmail &&
+    item.source === 'email_inbound'
+  ))
+
+  // Lead-authored conversation opt-outs persist a global suppression; staff messages do not.
+  const conversationOptOutRes = await app.request(
+    `/api/v1/leads/${optOutInbound.data.lead_id}/conversation/messages`,
+    {
+      method: 'POST',
+      headers: CLIENT_HEADERS,
+      body: JSON.stringify({
+        sender_type: 'lead',
+        content: 'Please stop contacting me.',
+        review_state: 'approved',
+      }),
+    },
+    DEMO_ENV
+  )
+  assert.equal(conversationOptOutRes.status, 201)
+  assert.ok(memorySuppressions.some(item =>
+    item.workspace_id === WORKSPACE_ID &&
+    item.channel === 'all' &&
+    item.contact_identifier === optOutEmail
+  ))
+
   // 4. Outbound email dispatch + idempotency + bounce webhook -> suppression
   const outIdem = `out-idem-${Date.now()}`
   const targetEmail = `bounce-target-${Date.now()}@example.com`
@@ -146,10 +197,33 @@ test('Email Channel: Config, Templates, Inbound-to-Lead, Outbound, Bounce, and S
   )
   assert.equal(blockedSend.status, 409)
 
-  // 5. Public 1-click unsubscribe
+  // 5. Public 1-click unsubscribe requires a valid signed token
   const unsubEmail = `unsub-${Date.now()}@example.com`
-  const unsubRes = await app.request(
+  const missingTokenRes = await app.request(
     `/api/v1/public/email/unsubscribe?workspace_id=${WORKSPACE_ID}&email=${encodeURIComponent(unsubEmail)}`,
+    {},
+    DEMO_ENV
+  )
+  assert.equal(missingTokenRes.status, 403)
+
+  const tamperedTokenRes = await app.request(
+    `/api/v1/public/email/unsubscribe?workspace_id=${WORKSPACE_ID}&email=${encodeURIComponent(unsubEmail)}&token=invalid-signature`,
+    {},
+    DEMO_ENV
+  )
+  assert.equal(tamperedTokenRes.status, 403)
+
+  const validToken = createEmailUnsubscribeToken(DEMO_ENV, WORKSPACE_ID, unsubEmail)
+  assert.ok(validToken)
+  const crossEmailRes = await app.request(
+    `/api/v1/public/email/unsubscribe?workspace_id=${WORKSPACE_ID}&email=${encodeURIComponent('other-' + unsubEmail)}&token=${encodeURIComponent(validToken)}`,
+    {},
+    DEMO_ENV
+  )
+  assert.equal(crossEmailRes.status, 403)
+
+  const unsubRes = await app.request(
+    `/api/v1/public/email/unsubscribe?workspace_id=${WORKSPACE_ID}&email=${encodeURIComponent(unsubEmail)}&token=${encodeURIComponent(validToken)}`,
     {},
     DEMO_ENV
   )

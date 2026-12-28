@@ -82,8 +82,11 @@ export async function runFollowUpStrategyAgent(
         maxRetries: 1,
         thinking: ctx.thinkingProfile ?? resolveAgentThinkingProfile('follow-up-strategy', ctx, input),
       })
+      const output = res.output.should_send
+        ? res.output
+        : { ...res.output, message_body: '' }
       return {
-        output: res.output,
+        output,
         validationStatus: 'validated',
         inputTokens: res.inputTokens ?? 0,
         outputTokens: res.outputTokens ?? 0,

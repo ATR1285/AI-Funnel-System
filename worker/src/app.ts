@@ -2029,7 +2029,7 @@ app.post('/public/funnels/:slug/submissions', async (c) => {
     if (!parsed.success) return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Check the required fields and consent.' } }, 422)
     try {
       const fingerprint = await fingerprintRequest(c.req.header('CF-Connecting-IP') ?? c.req.header('X-Forwarded-For') ?? 'unknown')
-      const data = await supabaseRequest<{ lead_id?: string; workspace_id?: string }>(env, undefined, '/rest/v1/rpc/submit_public_funnel', { method: 'POST', body: JSON.stringify({ requested_slug: c.req.param('slug'), submitted_answers: { ...parsed.data.answers, consent: true }, consented: true, request_fingerprint: fingerprint, request_key: c.req.header('Idempotency-Key') ?? null }) })
+      const data = await supabaseServiceRequest<{ receipt?: string; message?: string; lead_id?: string; workspace_id?: string }>(env, '/rest/v1/rpc/submit_public_funnel', { method: 'POST', body: JSON.stringify({ requested_slug: c.req.param('slug'), submitted_answers: { ...parsed.data.answers, consent: true }, consented: true, request_fingerprint: fingerprint, request_key: c.req.header('Idempotency-Key') ?? null }) })
       if (data?.lead_id && data?.workspace_id) {
         const ans = parsed.data.answers
         await recordWorkspaceNotification(
@@ -2054,7 +2054,7 @@ app.post('/public/funnels/:slug/submissions', async (c) => {
           logEvent('warn', 'auto_qualify_failed', { requestId: getRequestId(c), workspaceId: data.workspace_id, leadId: data.lead_id, source: 'public_funnel_submission', error: err })
         })
       }
-      return c.json({ data }, 201)
+      return c.json({ data: { receipt: data?.receipt, message: data?.message ?? 'Thanks — your enquiry has been received.' } }, 201)
     } catch (error) { return errorResponse(c, error) }
   }
   const funnel = memoryFunnels.find((item) => item.slug === c.req.param('slug') && item.status === 'published')
@@ -3379,9 +3379,32 @@ app.post('/leads/:id/conversation/messages', async (c) => {
   if (!parsed.success) return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid message payload.' } }, 422)
   try {
     const actor = await requireActor(c, 'leads.manage', 'ai_funnel')
+    const optOutClassification = parsed.data.sender_type === 'lead'
+      ? classifyOptOutIntent(parsed.data.content)
+      : null
+    const shouldPersistOptOut = Boolean(
+      optOutClassification?.detected &&
+      optOutClassification.confidence === 'high' &&
+      optOutClassification.scope !== 'none'
+    )
     if (!configured(env)) {
       const lead = memoryLeads.find(l => l.id === leadId && l.workspace_id === actor.workspaceId)
       if (!lead) return c.json({ error: { code: 'LEAD_NOT_FOUND', message: 'Lead not found.' } }, 404)
+      if (shouldPersistOptOut && optOutClassification && optOutClassification.scope !== 'none') {
+        const optOutResult = await persistOptOut(env, {
+          workspaceId: actor.workspaceId,
+          leadId,
+          scope: optOutClassification.scope,
+          reason: optOutClassification.reason,
+          source: 'lead_conversation_message',
+          email: lead.email,
+          phone: lead.phone,
+          demoStores: { memoryLeads, memorySuppressions, memoryEmailSuppressions, memoryScheduledActions },
+        })
+        if (!optOutResult.success) {
+          return c.json({ error: { code: optOutResult.errorCode ?? 'OPT_OUT_PERSISTENCE_FAILED', message: 'Could not safely persist the communication preference.' } }, 503)
+        }
+      }
       let conv = memoryConversations.find(cv => cv.lead_id === leadId && cv.workspace_id === actor.workspaceId)
       if (!conv) {
         conv = { id: crypto.randomUUID(), workspace_id: actor.workspaceId, lead_id: leadId, channel: 'web', status: 'open', created_at: new Date().toISOString(), updated_at: new Date().toISOString() }
@@ -3399,6 +3422,18 @@ app.post('/leads/:id/conversation/messages', async (c) => {
       memoryMessages.push(msg)
       conv.updated_at = new Date().toISOString()
       return c.json({ data: msg }, 201)
+    }
+    if (shouldPersistOptOut && optOutClassification && optOutClassification.scope !== 'none') {
+      const optOutResult = await persistOptOut(env, {
+        workspaceId: actor.workspaceId,
+        leadId,
+        scope: optOutClassification.scope,
+        reason: optOutClassification.reason,
+        source: 'lead_conversation_message',
+      })
+      if (!optOutResult.success) {
+        return c.json({ error: { code: optOutResult.errorCode ?? 'OPT_OUT_PERSISTENCE_FAILED', message: 'Could not safely persist the communication preference.' } }, 503)
+      }
     }
     let convRows = await supabaseRequest<Array<{ id: string }>>(env, actor.accessToken, `/rest/v1/conversations?select=id&lead_id=eq.${leadId}&workspace_id=eq.${actor.workspaceId}&limit=1`)
     let convId = convRows[0]?.id
@@ -5507,7 +5542,14 @@ app.post('/crm/sync/:leadId', async (c) => {
   const env = localEnv(c.env)
   try {
     const actor = await requireActor(c, 'leads.manage', 'ai_funnel')
-    const lead = memoryLeads.find(l => l.id === c.req.param('leadId') && l.workspace_id === actor.workspaceId)
+    const leadId = c.req.param('leadId')
+    const lead = configured(env)
+      ? (await supabaseRequest<Array<Record<string, any>>>(
+          env,
+          actor.accessToken,
+          `/rest/v1/leads?select=*&id=eq.${encodeURIComponent(leadId)}&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&limit=1`
+        ))[0]
+      : memoryLeads.find(l => l.id === leadId && l.workspace_id === actor.workspaceId)
     if (!lead) return c.json({ error: { code: 'LEAD_NOT_FOUND', message: 'Lead not found.' } }, 404)
 
     const body = await c.req.json().catch(() => ({}))
@@ -6815,6 +6857,8 @@ app.route('/', createEmailRoutes({
   errorResponse,
   memoryLeads,
   memoryConversations,
+  memorySuppressions,
+  memoryScheduledActions,
   memoryNotifications,
   memoryDna: memoryBusinessDna,
   memoryDnaVersions: memoryBusinessDnaVersions,

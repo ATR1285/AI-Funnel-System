@@ -8,6 +8,37 @@ import { cancelEntityScheduledActions } from './scheduler.ts'
 import { configured, supabaseServiceRequest, type PrivilegedEnv } from './supabase.ts'
 import { ingestWorkflowEvent } from './workflow-engine.ts'
 
+function resolveUnsubscribeSecret(env: EmailChannelEnv): string | null {
+  const secret = env.EMAIL_WEBHOOK_SECRET || env.SUPABASE_SERVICE_ROLE_KEY
+  if (secret && secret.trim()) return secret.trim()
+  if (!configured(env)) return 'buildicy-demo-unsubscribe-secret'
+  return null
+}
+
+export function createEmailUnsubscribeToken(env: EmailChannelEnv, workspaceId: string, email: string): string | null {
+  const secret = resolveUnsubscribeSecret(env)
+  if (!secret || !workspaceId.trim() || !email.trim()) return null
+  const normalizedEmail = email.trim().toLowerCase()
+  return createHmac('sha256', secret)
+    .update(`unsubscribe:v1:${workspaceId.trim()}:${normalizedEmail}`)
+    .digest('hex')
+}
+
+export function verifyEmailUnsubscribeToken(
+  env: EmailChannelEnv,
+  workspaceId: string,
+  email: string,
+  token: string | undefined | null
+): boolean {
+  if (!token || typeof token !== 'string') return false
+  const expected = createEmailUnsubscribeToken(env, workspaceId, email)
+  if (!expected) return false
+  const actualBuf = Buffer.from(token.trim(), 'utf8')
+  const expectedBuf = Buffer.from(expected, 'utf8')
+  if (actualBuf.length !== expectedBuf.length) return false
+  return timingSafeEqual(actualBuf, expectedBuf)
+}
+
 export type EmailChannelEnv = PrivilegedEnv & {
   RESEND_API_KEY?: string
   RESEND_FROM_EMAIL?: string
@@ -410,7 +441,8 @@ export async function dispatchWorkspaceEmail(params: {
   }).catch(() => ({ ok: false as const, dna: undefined }))
 
   const businessName = dna.ok ? dna.dna?.business_profile?.business_name ?? config.sender_name : config.sender_name
-  const unsubscribeUrl = `${(env.APP_ORIGIN || 'http://localhost:5173').replace(/\/$/, '')}/api/v1/public/email/unsubscribe?workspace_id=${encodeURIComponent(workspaceId)}&email=${encodeURIComponent(toEmail)}`
+  const unsubscribeToken = createEmailUnsubscribeToken(env, workspaceId, toEmail)
+  const unsubscribeUrl = `${(env.APP_ORIGIN || 'http://localhost:5173').replace(/\/$/, '')}/api/v1/public/email/unsubscribe?workspace_id=${encodeURIComponent(workspaceId)}&email=${encodeURIComponent(toEmail)}${unsubscribeToken ? `&token=${encodeURIComponent(unsubscribeToken)}` : ''}`
 
   const signatureText = config.signature_text ? `\n\n${config.signature_text}` : `\n\n— ${businessName}`
   const finalText = `${input.body_text}${signatureText}\n\nUnsubscribe: ${unsubscribeUrl}`
