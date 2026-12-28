@@ -387,7 +387,7 @@ export function createEmailRoutes<TEnv extends EmailChannelEnv>(deps: EmailRoute
             status: 'new',
             source: 'email_inbound',
             created_at: now,
-            consent: true,
+            consent: false,
             stage: 'NEW',
             recovery_score: 50,
             recovery_priority: 'Warm Recovery',
@@ -427,7 +427,7 @@ export function createEmailRoutes<TEnv extends EmailChannelEnv>(deps: EmailRoute
               email_normalized: fromEmail,
               source: 'email_inbound',
               status: 'new',
-              communication_preferences: { email_consent: true, service: payload.subject },
+              communication_preferences: { service: payload.subject },
             }),
           })
           leadId = createdLead[0]?.id ? String(createdLead[0].id) : null

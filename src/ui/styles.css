@@ -4274,6 +4274,23 @@
 .pill-neutral { background: #f1f5f9; color: #475569; }
 
 .ws-cards-list { display: flex; flex-direction: column; gap: 10px; }
+.campaign-form, .campaign-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.campaign-form { margin: 14px 0 20px; }
+.campaign-form input, .campaign-form select, .campaign-form textarea {
+  min-width: 0; border: 1px solid #cbd5e1; border-radius: 8px; padding: 9px 11px; font: inherit; font-size: 13px;
+}
+.campaign-form input { flex: 1 1 160px; }
+.campaign-form textarea { flex: 1 1 100%; resize: vertical; }
+.campaign-form small { flex: 1 1 260px; color: #475569; }
+.campaign-card { flex-wrap: wrap; overflow-wrap: anywhere; }
+.campaign-card > div:first-child { flex: 1 1 310px; min-width: 0; }
+.campaign-card p { font-size: 13px; margin: 6px 0 0; white-space: pre-wrap; }
+.campaign-card small { color: #475569; }
+.campaign-card button { font-size: 12px; padding: 6px 10px; }
+.campaign-card button:disabled { opacity: 0.55; cursor: not-allowed; }
+.campaign-card small[role="status"], .campaign-form small[role="status"] {
+  flex-basis: 100%; background: var(--purple-50); border-radius: 8px; color: #5b21b6; padding: 9px 12px;
+}
 .ws-manage-card, .lead-select-row {
   display: flex;
   justify-content: space-between;

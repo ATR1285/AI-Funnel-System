@@ -26,6 +26,8 @@ test('Campaign Dispatch — live mode enforces opt_out, communication_preference
   let queriedLeadsSelect = ''
   let queriedSuppressions = false
   let queriedEmailSuppressions = false
+  const inserted = new Map<string, { entity_id: string }>()
+  let failQueue = false
 
   globalThis.fetch = (async (input: RequestInfo | URL, _init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -67,16 +69,23 @@ test('Campaign Dispatch — live mode enforces opt_out, communication_preference
     }
     if (url.includes('/rest/v1/campaigns?')) {
       return new Response(
-        JSON.stringify([{ id: 'camp-live-1', direction: 'outbound', channel: 'email', client_approved: true }]),
+        JSON.stringify([{ id: 'camp-live-1', workspace_id: wsA, name: 'Spring', direction: 'outbound',
+          channel: 'email', client_approved: true, status: 'active', message_template: 'Hello {{name}}' }]),
         { status: 200 }
       )
     }
     if (url.includes('/rest/v1/leads?')) {
       queriedLeadsSelect = url
+      if (new URL(url).searchParams.get('offset') === '0') {
+        return Response.json(Array.from({ length: 500 }, (_, index) => ({
+          id: 'unconsented-' + index, communication_preferences: {},
+        })))
+      }
       return new Response(
         JSON.stringify([
           {
             id: 'lead-ok',
+            name: 'Buyer',
             opt_out: false,
             stage: 'NURTURE',
             email_normalized: 'ok@example.com',
@@ -130,11 +139,37 @@ test('Campaign Dispatch — live mode enforces opt_out, communication_preference
     }
     if (url.includes('/rest/v1/suppression_list?')) {
       queriedSuppressions = true
+      if (new URL(url).searchParams.get('offset') === '0') {
+        return Response.json(Array.from({ length: 500 }, (_, index) => ({
+          channel: 'email', contact_identifier: 'other-' + index + '@example.org',
+        })))
+      }
       return new Response(JSON.stringify([{ channel: 'email', contact_identifier: 'suppressed@example.com' }]), { status: 200 })
     }
     if (url.includes('/rest/v1/email_suppressions?')) {
       queriedEmailSuppressions = true
       return new Response(JSON.stringify([{ email_normalized: 'bounced@example.com' }]), { status: 200 })
+    }
+    if (url.includes('/rest/v1/scheduled_actions?')) {
+      if (failQueue) return Response.json({ message: 'Queue unavailable' }, { status: 503 })
+      assert.equal(_init?.method, 'POST')
+      assert.equal(new URL(url).searchParams.get('on_conflict'), 'workspace_id,idempotency_key')
+      assert.equal(new Headers(_init?.headers).get('Prefer'), 'resolution=ignore-duplicates,return=representation')
+      const rows = JSON.parse(String(_init?.body))
+      assert.equal(rows.length, 1)
+      const [row] = rows
+      assert.equal(row.workspace_id, wsA)
+      assert.equal(row.entity_type, 'lead')
+      assert.equal(row.entity_id, 'lead-ok')
+      assert.equal(row.action_type, 'email_dispatch')
+      assert.equal(row.state, 'pending')
+      assert.equal(row.payload.campaign_id, 'camp-live-1')
+      assert.equal(row.payload.body, 'Hello Buyer')
+      assert.equal(row.payload.subject, 'Spring')
+      assert.ok(row.idempotency_key)
+      if (inserted.has(row.idempotency_key)) return Response.json([])
+      inserted.set(row.idempotency_key, row)
+      return Response.json([{ entity_id: row.entity_id }], { status: 201 })
     }
     return new Response(JSON.stringify([]), { status: 200 })
   }) as typeof fetch
@@ -164,7 +199,7 @@ test('Campaign Dispatch — live mode enforces opt_out, communication_preference
     }
     assert.deepEqual(body.data.lead_ids, ['lead-ok'])
     assert.equal(body.data.dispatched_count, 1)
-    assert.equal(body.data.blocked_count, 6)
+    assert.equal(body.data.blocked_count, 506)
 
     const reasonMap = Object.fromEntries(body.data.blocked.map((b) => [b.lead_id, b.reason_code]))
     assert.equal(reasonMap['lead-optout-col'], 'OPTED_OUT')
@@ -173,6 +208,16 @@ test('Campaign Dispatch — live mode enforces opt_out, communication_preference
     assert.equal(reasonMap['lead-suppressed-list'], 'SUPPRESSED')
     assert.equal(reasonMap['lead-email-bounced'], 'SUPPRESSED')
     assert.equal(reasonMap['lead-disqualified-stage'], 'LIFECYCLE_BLOCKED')
+    assert.equal(inserted.size, 1)
+    const dispatch = () => app.request('/api/v1/campaigns/camp-live-1/dispatch', {
+      method: 'POST', headers: { Authorization: 'Bearer live-user-token' },
+    }, liveEnv)
+    const repeat = (await (await dispatch()).json()).data
+    assert.equal(repeat.queued_count, 0)
+    assert.equal(repeat.duplicate_count, 1)
+    assert.deepEqual(repeat.lead_ids, [])
+    failQueue = true
+    assert.equal((await dispatch()).status, 500)
   } finally {
     globalThis.fetch = origFetch
   }

@@ -1,6 +1,9 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { ingestWorkflowEvent } from './workflow-engine.ts'
+import { campaignJobCounts, queueCampaign } from './campaign-dispatch.ts'
+import { memoryEmailSuppressions } from './email-channel.ts'
+import type { ScheduledActionRecord } from './scheduler.ts'
 import {
   campaignCreateSchema,
   followUpTaskCreateSchema,
@@ -23,7 +26,6 @@ import {
 import type { AIProviderEnv, ThinkingEffort } from '../../packages/ai-core/src/index.ts'
 import {
   AUTOMATION_REGISTRY,
-  canProceedToFollowUp,
   evaluateAutomationPolicy,
 } from '../../packages/automations/src/index.ts'
 import { maybeCreateAIProvider } from './ai-provider.ts'
@@ -38,7 +40,8 @@ export type PlatformRouteDeps<TEnv extends SupabaseEnv> = {
   requireAdmin: (c: any) => Promise<{ userId: string; accessToken: string }>
   errorResponse: (c: any, error: unknown) => Response
   demoWorkspace: string
-  memoryLeads: Array<Record<string, any>>
+  memoryLeads: Array<Record<string, any> & { id: string }>
+  memoryScheduledActions?: ScheduledActionRecord[]
   memoryConversations: Array<Record<string, any>>
   memoryAppointments: Array<Record<string, any>>
   memoryBusinessDna: Record<string, any>
@@ -57,6 +60,7 @@ export type CampaignItem = {
   channel: string
   funnel_id?: string
   message_template: string
+  audience_filter?: Record<string, unknown>
   ai_instructions: string
   client_approved: boolean
   approved_at?: string | null
@@ -116,6 +120,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
   const router = new Hono<{ Bindings: TEnv }>()
 
   const memoryAgentExecutions: AgentExecutionRecord[] = []
+  const campaignJobs = deps.memoryScheduledActions ?? []
   const memoryCampaigns: CampaignItem[] = [
     {
       id: 'camp-inbound-wa',
@@ -961,6 +966,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           body: JSON.stringify({
             workspace_id: actor.workspaceId,
             ...parsed.data,
+            client_approved: false,
             status: 'draft',
           }),
         })
@@ -975,8 +981,9 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
         channel: parsed.data.channel,
         funnel_id: parsed.data.funnel_id,
         message_template: parsed.data.message_template,
+        audience_filter: parsed.data.audience_filter,
         ai_instructions: parsed.data.ai_instructions,
-        client_approved: parsed.data.client_approved,
+        client_approved: false,
         status: 'draft',
         created_at: new Date().toISOString(),
       }
@@ -1044,160 +1051,31 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
     const env = deps.localEnv(c.env)
     const id = c.req.param('id')
     try {
-      const actor = await deps.requireActor(c, 'workflows.manage', 'ai_funnel')
-      if (!configured(env)) {
-        const camp = memoryCampaigns.find(cm => cm.id === id && cm.workspace_id === actor.workspaceId)
-        if (!camp) return c.json({ error: { code: 'NOT_FOUND', message: 'Campaign not found.' } }, 404)
-        if (camp.direction === 'outbound' && !camp.client_approved) {
-          return c.json({ error: { code: 'APPROVAL_REQUIRED', message: 'Outbound campaigns require explicit client approval before dispatching.' } }, 409)
-        }
-        const channel: 'email' | 'whatsapp' = camp.channel === 'email' ? 'email' : 'whatsapp'
-        const eligibleIds: string[] = []
-        const blocked: Array<{ lead_id: string; reason_code: string }> = []
-        for (const l of deps.memoryLeads) {
-          if (l.workspace_id !== actor.workspaceId) continue
-          const prefs = (l.communication_preferences ?? {}) as Record<string, unknown>
-          const emailNorm = typeof l.email === 'string' ? l.email.toLowerCase() : ''
-          const phoneNorm = typeof l.phone === 'string' ? l.phone : ''
-          const phoneDigits = phoneNorm.replace(/\D/g, '')
-          const isSuppressed = memorySuppressions.some(
-            (s) =>
-              s.workspace_id === actor.workspaceId &&
-              (s.contact_identifier === emailNorm ||
-                s.contact_identifier === phoneNorm ||
-                (Boolean(phoneDigits) && s.contact_identifier.replace(/\D/g, '') === phoneDigits))
-          )
-          const hasConsent =
-            channel === 'email'
-              ? (typeof prefs.email_consent === 'boolean' ? prefs.email_consent : Boolean(l.consent))
-              : (typeof prefs.whatsapp_consent === 'boolean' ? prefs.whatsapp_consent : Boolean(l.consent))
-          const policy = canProceedToFollowUp({
-            channel,
-            hasConsent,
-            optedOut: Boolean(l.opt_out === true || prefs.opted_out === true),
-            suppressed: isSuppressed,
-            leadLifecycleStage: typeof l.stage === 'string' ? l.stage : undefined,
-            isDemoWorkspace: true,
-          })
-          if (policy.allowed) {
-            eligibleIds.push(l.id)
-          } else {
-            blocked.push({ lead_id: l.id, reason_code: policy.reasonCode })
-          }
-        }
-        return c.json({
-          data: {
-            campaign_id: camp.id,
-            delivery_mode: 'simulated',
-            dispatched_count: eligibleIds.length,
-            blocked_count: blocked.length,
-            lead_ids: eligibleIds,
-            blocked,
-          },
-        })
+      const { workspaceId, accessToken, isPlatformAdmin } = await deps.requireActor(c, 'workflows.manage', 'ai_funnel')
+      const live = configured(env)
+      const campaign = live
+        ? (await supabaseRequest<CampaignItem[]>(env, accessToken,
+            `/rest/v1/campaigns?select=*&id=eq.${encodeURIComponent(id)}&workspace_id=eq.${encodeURIComponent(workspaceId)}&limit=1`))[0]
+        : memoryCampaigns.find(cm => cm.id === id && cm.workspace_id === workspaceId)
+      if (!campaign || campaign.workspace_id !== workspaceId || campaign.id !== id) {
+        return c.json({ error: { code: 'NOT_FOUND', message: 'Campaign not found.' } }, 404)
       }
-
-      const campRows = await supabaseRequest<Array<{ id: string; direction: string; channel: string; client_approved: boolean }>>(
-        env,
-        actor.accessToken,
-        `/rest/v1/campaigns?select=id,direction,channel,client_approved&id=eq.${encodeURIComponent(id)}&workspace_id=eq.${actor.workspaceId}&limit=1`
-      )
-      if (!campRows[0]) return c.json({ error: { code: 'NOT_FOUND', message: 'Campaign not found.' } }, 404)
-      if (campRows[0].direction === 'outbound' && !campRows[0].client_approved) {
-        return c.json({ error: { code: 'APPROVAL_REQUIRED', message: 'Outbound campaigns require explicit client approval before dispatching.' } }, 409)
-      }
-      const channel: 'email' | 'whatsapp' = campRows[0].channel === 'email' ? 'email' : 'whatsapp'
-
-      const [leads, suppressionRows, emailSuppressionRows] = await Promise.all([
-        supabaseRequest<Array<{
-          id: string
-          opt_out?: boolean
-          stage?: string
-          email_normalized?: string | null
-          phone_normalized?: string | null
-          whatsapp_number?: string | null
-          communication_preferences?: Record<string, unknown> | null
-        }>>(
-          env,
-          actor.accessToken,
-          `/rest/v1/leads?select=id,opt_out,stage,email_normalized,phone_normalized,whatsapp_number,communication_preferences&workspace_id=eq.${actor.workspaceId}&limit=50`
-        ),
-        supabaseServiceRequest<Array<{ channel?: string; contact_identifier?: string }>>(
-          env,
-          `/rest/v1/suppression_list?select=channel,contact_identifier&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&limit=500`
-        ),
-        channel === 'email'
-          ? supabaseServiceRequest<Array<{ email_normalized?: string }>>(
-              env,
-              `/rest/v1/email_suppressions?select=email_normalized&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&limit=500`
-            )
-          : Promise.resolve([]),
-      ])
-
-      const suppressedIdentifiers = new Map<string, Set<string>>()
-      for (const row of suppressionRows) {
-        const raw = (row.contact_identifier ?? '').trim().toLowerCase()
-        const digits = raw.replace(/\D/g, '')
-        const key = row.channel === 'all' ? 'all' : row.channel
-        if (raw && key) {
-          if (!suppressedIdentifiers.has(key)) suppressedIdentifiers.set(key, new Set())
-          suppressedIdentifiers.get(key)!.add(raw)
-          if (digits) suppressedIdentifiers.get(key)!.add(digits)
-        }
-      }
-      const isSuppressedIdentifier = (channelKey: 'email' | 'whatsapp', identifier: string) =>
-        Boolean(identifier) && (
-          suppressedIdentifiers.get('all')?.has(identifier) === true ||
-          suppressedIdentifiers.get(channelKey)?.has(identifier) === true
-        )
-      for (const row of emailSuppressionRows) {
-        const email = (row.email_normalized ?? '').trim().toLowerCase()
-        if (email) {
-          if (!suppressedIdentifiers.has('email')) suppressedIdentifiers.set('email', new Set())
-          suppressedIdentifiers.get('email')!.add(email)
-        }
-      }
-
-      const eligibleIds: string[] = []
-      const blocked: Array<{ lead_id: string; reason_code: string }> = []
-      for (const l of leads) {
-        const prefs = (l.communication_preferences ?? {}) as Record<string, unknown>
-        const emailNorm = (l.email_normalized ?? '').trim().toLowerCase()
-        const phoneDigits = (l.phone_normalized ?? '').replace(/\D/g, '')
-        const waDigits = (l.whatsapp_number ?? '').replace(/\D/g, '')
-        const isSuppressed =
-          Boolean(prefs.suppressed === true) ||
-          (channel === 'email' && isSuppressedIdentifier('email', emailNorm)) ||
-          (channel === 'whatsapp' && (isSuppressedIdentifier('whatsapp', phoneDigits) || isSuppressedIdentifier('whatsapp', waDigits)))
-        const hasConsent =
-          channel === 'email'
-            ? prefs.email_consent === true
-            : prefs.whatsapp_consent === true
-
-        const policy = canProceedToFollowUp({
-          channel,
-          hasConsent,
-          optedOut: Boolean(l.opt_out === true || prefs.opted_out === true),
-          suppressed: isSuppressed,
-          leadLifecycleStage: typeof l.stage === 'string' ? l.stage : undefined,
-        })
-        if (policy.allowed) {
-          eligibleIds.push(l.id)
-        } else {
-          blocked.push({ lead_id: l.id, reason_code: policy.reasonCode })
-        }
-      }
-
-      return c.json({
-        data: {
-          campaign_id: id,
-          delivery_mode: 'queued',
-          dispatched_count: eligibleIds.length,
-          blocked_count: blocked.length,
-          lead_ids: eligibleIds,
-          blocked,
-        },
+      // Platform admins can administer a campaign without a membership in its workspace.
+      const result = await queueCampaign(env, campaign, isPlatformAdmin ? undefined : accessToken, live ? undefined : {
+        leads: deps.memoryLeads.filter(l => l.workspace_id === workspaceId && !l.archived_at),
+        suppressions: memorySuppressions.filter(s => s.workspace_id === workspaceId),
+        emails: memoryEmailSuppressions.filter(s => s.workspace_id === workspaceId),
+        jobs: campaignJobs,
       })
+      return c.json({ data: result })
+    } catch (error) { return deps.errorResponse(c, error) }
+  })
+
+  router.get('/campaigns/:id/jobs', async (c) => {
+    try {
+      const { workspaceId } = await deps.requireActor(c, 'workflows.read', 'ai_funnel')
+      const counts = await campaignJobCounts(deps.localEnv(c.env), workspaceId, c.req.param('id'), campaignJobs)
+      return c.json({ data: counts })
     } catch (error) { return deps.errorResponse(c, error) }
   })
 

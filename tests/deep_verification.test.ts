@@ -8,6 +8,7 @@ import type { AIProvider, GenerateRequest, GenerateResult } from '../packages/ai
 import { makeAgentContext } from './helpers/agent-context.ts'
 
 const demoEnv = { DEMO_MODE: 'true' }
+const adminHeaders = { Authorization: 'Bearer buildicy-session-admin-token' }
 const prestigeHeaders = { Authorization: 'Bearer buildicy-session-client-token', 'Content-Type': 'application/json' }
 const apexHeaders = { Authorization: 'Bearer buildicy-session-apex-token', 'Content-Type': 'application/json' }
 
@@ -135,7 +136,7 @@ test('Journeys A-D & Multi-Tenant Isolation: outbound dispatch gate + cross-work
   const campRes = await app.request('/api/v1/campaigns', {
     method: 'POST',
     headers: prestigeHeaders,
-    body: JSON.stringify({ name: 'Unapproved Blast', direction: 'outbound', channel: 'whatsapp', objective: 'Test' }),
+    body: JSON.stringify({ name: 'Unapproved Blast', direction: 'outbound', channel: 'whatsapp', objective: 'Test', message_template: 'Hello {{name}}', client_approved: true }),
   }, demoEnv)
   const campId = (await campRes.json() as { data: { id: string } }).data.id
 
@@ -146,9 +147,31 @@ test('Journeys A-D & Multi-Tenant Isolation: outbound dispatch gate + cross-work
   await app.request(`/api/v1/campaigns/${campId}/approve`, { method: 'POST', headers: prestigeHeaders }, demoEnv)
   const okDispatch = await app.request(`/api/v1/campaigns/${campId}/dispatch`, { method: 'POST', headers: prestigeHeaders }, demoEnv)
   assert.equal(okDispatch.status, 200)
-  const dispatchData = (await okDispatch.json() as { data: { delivery_mode: string; dispatched_count: number } }).data
+  const dispatchData = (await okDispatch.json() as { data: { delivery_mode: string; dispatched_count: number; lead_ids: string[] } }).data
   assert.equal(dispatchData.delivery_mode, 'simulated')
   assert.ok(dispatchData.dispatched_count > 0)
+  assert.ok(dispatchData.lead_ids.includes('lead-re-3'))
+  assert.ok(!dispatchData.lead_ids.includes('lead-re-1'), 'Email permission cannot authorize WhatsApp')
+  assert.ok(!dispatchData.lead_ids.includes('lead-re-2'), 'Generic consent cannot authorize WhatsApp')
+  const repeat = await app.request(`/api/v1/campaigns/${campId}/dispatch`, { method: 'POST', headers: prestigeHeaders }, demoEnv)
+  const result = (await repeat.json()).data
+  assert.equal(result.queued_count, 0)
+  assert.equal(result.duplicate_count, dispatchData.dispatched_count)
+  const jobs = await app.request('/api/v1/admin/scheduled-jobs?action_type=whatsapp_dispatch', { headers: adminHeaders }, demoEnv)
+  const matching = (await jobs.json()).data.filter((row: { payload: { campaign_id: string } }) => row.payload.campaign_id === campId)
+  assert.equal(matching.length, 1)
+  assert.equal(matching[0].payload.body, 'Hello David Sterling')
+  assert.equal(matching[0].entity_id, 'lead-re-3')
+  const counts = await app.request(`/api/v1/campaigns/${campId}/jobs`, { headers: prestigeHeaders }, demoEnv)
+  assert.equal((await counts.json()).data.pending, 1)
+  const other = await app.request(`/api/v1/campaigns/${campId}/dispatch`, { method: 'POST', headers: apexHeaders }, demoEnv)
+  assert.equal(other.status, 404)
+  const pause = await app.request(`/api/v1/campaigns/${campId}/status`, {
+    method: 'POST', headers: prestigeHeaders, body: JSON.stringify({ status: 'paused' }),
+  }, demoEnv)
+  assert.equal(pause.status, 200)
+  const paused = await app.request(`/api/v1/campaigns/${campId}/dispatch`, { method: 'POST', headers: prestigeHeaders }, demoEnv)
+  assert.equal(paused.status, 409)
 
   // Workspace B (Apex) cannot see Workspace A (Prestige) campaigns or tasks
   const apexCamps = await app.request('/api/v1/campaigns', { headers: apexHeaders }, demoEnv)

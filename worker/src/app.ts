@@ -95,6 +95,7 @@ type Lead = {
   source: string
   created_at: string
   consent: boolean
+  communication_preferences?: Record<string, unknown>
   stage?: CanonicalLeadStage
   stage_entered_at?: string
   stage_history?: Array<{ from?: string; to: string; at: string; reason?: string }>
@@ -304,6 +305,7 @@ const memoryLeads: Lead[] = [
     created_at: new Date(Date.now() - 3600000 * 2).toISOString(),
     last_activity_at: new Date(Date.now() - 3600000 * 1.2).toISOString(),
     consent: true,
+    communication_preferences: { email_consent: true },
     duplicate_count: 0,
     activity_logs: [
       { id: 'act-1', action: 'APPOINTMENT_BOOKED', details: 'VIP Site Visit scheduled for Thursday at 11:00 AM with Christian Sterling.', created_at: new Date(Date.now() - 3600000 * 1.2).toISOString(), actor: 'Buildicy AI Concierge' },
@@ -389,6 +391,7 @@ const memoryLeads: Lead[] = [
     created_at: new Date(Date.now() - 3600000 * 18).toISOString(),
     last_activity_at: new Date(Date.now() - 3600000 * 4).toISOString(),
     consent: true,
+    communication_preferences: { whatsapp_consent: true },
     duplicate_count: 0,
     activity_logs: [
       { id: 'act-6', action: 'NO_SHOW_DETECTED', details: 'Buyer did not arrive for Friday 6:30 PM showing. Triggered No-Show Recovery Engine.', created_at: new Date(Date.now() - 3600000 * 4).toISOString(), actor: 'No-Show Monitor' },
@@ -4353,7 +4356,7 @@ app.post('/leads/deduplicate', async (c) => {
             external_source_id: external_source_id ?? null,
             is_duplicate: isAmbiguous,
             duplicate_of_id: isAmbiguous ? String(existingRows[0].id) : null,
-            communication_preferences: { email_consent: true, whatsapp_consent: true }
+            communication_preferences: {}
           })
         })
       } catch (err) {
@@ -4460,7 +4463,7 @@ app.post('/leads/deduplicate', async (c) => {
       duplicate_of_id: matches.length > 1 ? matches[0].id : null,
       created_at: now,
       last_activity_at: now,
-      consent: true,
+      consent: false,
       crm_sync_status: 'pending',
       duplicate_count: 0,
       activity_logs: [{
@@ -6963,6 +6966,7 @@ app.route('/', createPlatformRoutes({
   errorResponse,
   demoWorkspace,
   memoryLeads,
+  memoryScheduledActions,
   memoryConversations,
   memoryAppointments,
   memoryBusinessDna,

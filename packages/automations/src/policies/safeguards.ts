@@ -11,7 +11,7 @@ export function evaluateAutomationPolicy(input: AutomationPolicyInput): Automati
     return { allowed: false, deliveryMode: input.isDemoWorkspace ? 'simulated' : 'live', action: 'block', reason: 'contact_opted_out' }
   }
 
-  if (input.channel !== 'internal' && !input.hasConsent) {
+  if (input.channel !== 'internal' && input.hasConsent !== true) {
     return { allowed: false, deliveryMode: input.isDemoWorkspace ? 'simulated' : 'live', action: 'block', reason: 'missing_channel_consent' }
   }
 

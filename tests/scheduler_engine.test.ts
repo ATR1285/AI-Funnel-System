@@ -225,6 +225,128 @@ test('Appointment reminder lifecycle API: settings, create, confirm, reschedule,
   assert.equal(((await retryRes.json()) as { data: { job: { state: string } } }).data.job.state, 'pending')
 })
 
+for (const channel of ['email', 'whatsapp'] as const) {
+  for (const actionType of [`${channel}_dispatch`, 'followup_step', 'appointment_reminder']) {
+    test(`${actionType} requires explicit ${channel} consent at delivery time`, async (t) => {
+      const key = `${channel}_consent`
+      const otherKey = channel === 'email' ? 'whatsapp_consent' : 'email_consent'
+      const sends: string[] = []
+      const patches: Array<{ state: string; last_error: string | null }> = []
+      let preferences: Record<string, unknown> | null | undefined
+      let optedOut = false
+      t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input))
+        if (url.hostname !== 'example.supabase.co') {
+          sends.push(url.hostname)
+          return Response.json({ id: 'email-1', messages: [{ id: 'wa-1' }] })
+        }
+        switch (url.pathname) {
+          case '/rest/v1/rpc/claim_due_actions':
+            return Response.json([{
+              id: 'job', workspace_id: PRESTIGE_WS, attempts: 1, action_type: actionType, idempotency_key: 'key',
+              payload: { lead_id: 'lead', appointment_id: 'apt', step_id: 'step', sequence_id: 'seq',
+                body: 'Hello', channel, email_consent: true, whatsapp_consent: true },
+            }])
+          case '/rest/v1/leads':
+            return Response.json([{ id: 'lead', name: 'Buyer', email_normalized: 'test@example.org', phone: '15555550100',
+              opt_out: optedOut, consent: true, communication_preferences: preferences }])
+          case '/rest/v1/appointments': return Response.json([{ id: 'apt', status: 'confirmed' }])
+          case '/rest/v1/followup_steps':
+            return Response.json([{ id: 'step', action_type: channel, position: 1, config: { subject: 'Test', body: 'Hello' } }])
+          case '/rest/v1/followup_sequences': return Response.json([{ id: 'seq', status: 'active' }])
+          case '/rest/v1/scheduled_actions':
+            if (init?.method === 'PATCH') patches.push(JSON.parse(String(init.body)))
+        }
+        return Response.json([])
+      })
+      const run = () => dispatchDueActions({
+        DEMO_MODE: 'false', ENABLE_BACKGROUND_DISPATCH: 'true',
+        SUPABASE_URL: 'https://example.supabase.co', SUPABASE_ANON_KEY: 'anon', SUPABASE_SERVICE_ROLE_KEY: 'service',
+        RESEND_API_KEY: 'test', RESEND_FROM_EMAIL: 'test@example.org', META_WHATSAPP_TOKEN: 'test', META_WHATSAPP_PHONE_ID: 'test',
+      })
+      for (preferences of [undefined, null, {}, { [otherKey]: true }, { [key]: null }, { [key]: false }, { [key]: 'true' }, { [key]: 1 }]) {
+        await run()
+        const patch = patches.pop()
+        assert.equal(patch?.state, 'cancelled', JSON.stringify(preferences))
+        assert.equal(patch?.last_error, 'missing_channel_consent')
+      }
+      preferences = { [key]: true, opted_out: true }
+      await run()
+      assert.equal(patches.pop()?.last_error, 'opted_out')
+      preferences = { [key]: true }
+      optedOut = true
+      await run()
+      assert.equal(patches.pop()?.last_error, 'opted_out')
+      assert.deepEqual(sends, [])
+      optedOut = false
+      await run()
+      assert.equal(patches.pop()?.state, 'succeeded')
+      assert.deepEqual(sends, [channel === 'email' ? 'api.resend.com' : 'graph.facebook.com'])
+    })
+  }
+}
+
+test('Campaign jobs recheck approval, consent, suppression and workspace status before provider delivery', async t => {
+  let status = 'paused'
+  let approved = true
+  let consent = true
+  let suppressed = false
+  let demo = false
+  const patches: Array<{ state: string; last_error: string | null }> = []
+  const sends: string[] = []
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input))
+    if (url.hostname === 'graph.facebook.com') {
+      sends.push(JSON.parse(String(init?.body)).to)
+      return Response.json({ messages: [{ id: 'msg' }] })
+    }
+    switch (url.pathname) {
+      case '/rest/v1/rpc/claim_due_actions':
+        return Response.json([{
+          id: 'job', workspace_id: PRESTIGE_WS, attempts: 1, action_type: 'whatsapp_dispatch',
+          entity_type: 'lead', entity_id: 'lead', idempotency_key: 'campaign:camp:whatsapp:lead',
+          payload: { campaign_id: 'camp', lead_id: 'lead', channel: 'whatsapp', body: 'Hello' },
+        }])
+      case '/rest/v1/leads':
+        return Response.json([{ id: 'lead', phone_normalized: '15555550100', communication_preferences: { whatsapp_consent: consent } }])
+      case '/rest/v1/campaigns':
+        assert.equal(url.searchParams.get('workspace_id'), 'eq.' + PRESTIGE_WS)
+        assert.equal(url.searchParams.get('id'), 'eq.camp')
+        return Response.json([{ status, direction: 'outbound', channel: 'whatsapp', client_approved: approved }])
+      case '/rest/v1/workspaces': return Response.json([{ is_demo: demo, status: 'active' }])
+      case '/rest/v1/suppression_list':
+        return Response.json(suppressed ? [{ channel: 'all', contact_identifier: '+1 (555) 555-0100' }] : [])
+      case '/rest/v1/scheduled_actions':
+        patches.push(JSON.parse(String(init?.body)))
+    }
+    return Response.json([])
+  })
+  const run = async () => {
+    await dispatchDueActions({
+      DEMO_MODE: 'false', ENABLE_BACKGROUND_DISPATCH: 'true', SUPABASE_URL: 'https://example.supabase.co',
+      SUPABASE_ANON_KEY: 'anon', SUPABASE_SERVICE_ROLE_KEY: 'service', META_WHATSAPP_TOKEN: 'test', META_WHATSAPP_PHONE_ID: 'test',
+    })
+    return patches.pop()
+  }
+  assert.equal((await run())?.state, 'pending')
+  status = 'active'
+  approved = false
+  assert.equal((await run())?.last_error, 'campaign_inactive')
+  approved = true
+  consent = false
+  assert.equal((await run())?.last_error, 'missing_channel_consent')
+  consent = true
+  suppressed = true
+  assert.equal((await run())?.last_error, 'suppressed')
+  suppressed = false
+  demo = true
+  assert.equal((await run())?.last_error, 'workspace_not_live')
+  assert.deepEqual(sends, [])
+  demo = false
+  assert.equal((await run())?.state, 'succeeded')
+  assert.deepEqual(sends, ['15555550100'])
+})
+
 test('Dispatcher: atomic claim, retryable vs permanent failures, max attempts, missing creds & Cloudflare scheduled()', async () => {
   const patchedPayloads: Array<{ url: string; body: Record<string, unknown> }> = []
   let claimCallCount = 0
@@ -305,7 +427,7 @@ test('Dispatcher: atomic claim, retryable vs permanent failures, max attempts, m
 
     if (url.includes('/rest/v1/leads')) {
       return new Response(
-        JSON.stringify([{ id: 'lead-1', name: 'Buyer', email_normalized: 'buyer@example.com', company: 'Co', opt_out: false, communication_preferences: {} }]),
+        JSON.stringify([{ id: 'lead-1', name: 'Buyer', email_normalized: 'buyer@example.com', company: 'Co', opt_out: false, communication_preferences: { email_consent: true } }]),
         { status: 200 }
       )
     }

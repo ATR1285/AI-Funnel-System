@@ -53,8 +53,25 @@ All 14 workflows are registered in [triggers/registry.ts](file:///c:/Users/KARTH
 
 ---
 
+### Local PostgreSQL migration verification
+
+On 2026-12-28, all 26 migrations through `202612270001` passed on local PostgreSQL 17.4.
+Run `npm run test:migrations` with PostgreSQL 15 or newer, including `pgcrypto`, and
+`initdb`, `pg_ctl` and `psql` on PATH. CI also runs this check.
+
+The test creates a temporary cluster on loopback and applies each migration in its
+own transaction. Before `20261210` it inserts synthetic records to verify appointment,
+lead activity and notification backfills. It then tests funnel intake and duplicate
+submissions, webhook claims, rate limits, scheduler leases, booking conflicts,
+and workspace isolation for leads, notifications, bookings and storage objects.
+The runner shuts down and removes the cluster after testing.
+
+The test uses minimal Auth and Storage fixtures. It does not read the app's
+Supabase credentials, run the separate bootstrap scripts, or verify deployed
+migration history, actual JWT authentication, file transfers or hosted API access.
+
 ## 7. Remaining Production Blockers
-1. **Live Supabase Migration & RLS Execution (High):** Migrations `20261210` and `20261211` must be applied via `supabase db push` on staging/production and smoke-tested against live PostgreSQL.
+1. **Hosted Supabase verification (High).** No hosted staging project was available for the local check. Compare the target's migration history and actual schema with the repository before any hosted rollout. Confirm the hosted API and access policies with separate workspace accounts.
 2. **Google Calendar OAuth Integration (High):** Mode A external calendar availability/event creation requires Google Cloud OAuth credentials and app verification.
 3. **Meta App Review & Live Provider Verification (High):** Instagram, Messenger, Meta Lead Ads, and WhatsApp templates require Meta Business Verification and live webhook testing.
 4. **Per-Tenant Encrypted Secrets UI/Storage (Medium):** `crm_connections` and `calendar_connections` require envelope encryption key management in Cloudflare Secrets.
@@ -64,7 +81,7 @@ All 14 workflows are registered in [triggers/registry.ts](file:///c:/Users/KARTH
 
 ## 8. Deployment Checklist
 1. Take Supabase backup snapshot.
-2. Run `supabase db push` (applying `20261210` and `20261211`).
+2. Review pending migrations against the intended target. Reconcile any SQL previously applied manually. Test the pending changes on staging before an approved production deployment.
 3. Configure Cloudflare Worker secrets (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `AI_API_KEY`, `RESEND_API_KEY`, `META_WHATSAPP_TOKEN`, `META_WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `DEMO_MODE=false`).
 4. Deploy Worker (`wrangler deploy`) and Vite frontend.
 5. Verify `/api/v1/health` returns `mode: "live"` and run staging smoke tests.

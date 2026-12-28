@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
 import { evaluateAutomationPolicy } from '../../packages/automations/src/policies/safeguards.ts'
 import { ResendEmailProvider } from './email-provider.ts'
+import { hasChannelConsent } from './channel-consent.ts'
 import { resolveApprovedBusinessDnaSnapshot, type MemoryDnaProfileRecord, type MemoryDnaVersionRecord } from './dna-snapshot.ts'
 import { logEvent } from './logger.ts'
 import { cancelEntityScheduledActions } from './scheduler.ts'
@@ -140,7 +141,6 @@ export const outboundEmailSendSchema = z.object({
   thread_id: z.string().max(200).optional(),
   in_reply_to: z.string().max(200).optional(),
   idempotency_key: z.string().trim().min(1).max(200).optional(),
-  skip_consent_check: z.boolean().optional(),
 })
 
 export const inboundEmailWebhookSchema = z.object({
@@ -316,7 +316,7 @@ export async function isEmailSuppressed(
   const rows = await supabaseServiceRequest<Array<{ id: string }>>(
     env,
     `/rest/v1/email_suppressions?select=id&workspace_id=eq.${encodeURIComponent(workspaceId)}&email_normalized=eq.${encodeURIComponent(email)}&limit=1`
-  ).catch(() => [])
+  )
   return rows.length > 0
 }
 
@@ -413,16 +413,34 @@ export async function dispatchWorkspaceEmail(params: {
     if (existing[0]) return { message: existing[0], deduplicated: true }
   }
 
-  // Suppression & Policy check
+  // Match the actual recipient, even when the caller supplies a lead ID.
   const suppressed = await isEmailSuppressed(env, workspaceId, toEmail)
+  const recipients = configured(env)
+    ? await supabaseServiceRequest<Array<{ id: string; opt_out?: boolean; communication_preferences?: Record<string, unknown> }>>(
+        env,
+        `/rest/v1/leads?select=id,opt_out,communication_preferences&workspace_id=eq.${encodeURIComponent(workspaceId)}&email_normalized=eq.${encodeURIComponent(toEmail)}&limit=2`
+      )
+    : (params.memoryLeads ?? []).filter(lead =>
+        lead.workspace_id === workspaceId && String(lead.email_normalized ?? lead.email ?? '').trim().toLowerCase() === toEmail
+      )
+  const recipient = recipients.length === 1 && (!input.lead_id || recipients[0].id === input.lead_id)
+    ? recipients[0]
+    : undefined
+  const preferences = recipient?.communication_preferences
   const policy = evaluateAutomationPolicy({
     channel: 'email',
-    optedOut: suppressed,
+    optedOut: recipient?.opt_out === true || preferences?.opted_out === true,
     suppressed,
-    hasConsent: input.skip_consent_check ? true : !suppressed,
+    hasConsent: hasChannelConsent('email', preferences),
     isDemoWorkspace: !configured(env),
   })
   if (!policy.allowed) {
+    if (policy.reason === 'missing_channel_consent') {
+      throw Object.assign(new Error('Email requires a matching workspace lead with explicit email consent.'), {
+        status: 409,
+        code: 'MISSING_CHANNEL_CONSENT',
+      })
+    }
     throw Object.assign(new Error(`Email blocked by suppression/consent policy (${policy.reason}).`), {
       status: 409,
       code: 'EMAIL_SUPPRESSED',

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createEmailUnsubscribeToken, memoryEmailSuppressions } from '../worker/src/email-channel.ts'
+import { createEmailUnsubscribeToken, dispatchWorkspaceEmail, memoryEmailSuppressions } from '../worker/src/email-channel.ts'
 import { memorySuppressions } from '../worker/src/platform-routes.ts'
 import test from 'node:test'
 import app from '../worker/src/app.ts'
@@ -10,6 +10,41 @@ const CLIENT_HEADERS = {
   authorization: 'Bearer buildicy-session-client-token',
   'content-type': 'application/json',
 }
+
+test('Manual email checks stored recipient consent and fails closed on ambiguous or unverifiable records', async (t) => {
+  const env = {
+    DEMO_MODE: 'false', SUPABASE_URL: 'https://example.supabase.co', SUPABASE_ANON_KEY: 'anon',
+    SUPABASE_SERVICE_ROLE_KEY: 'test', RESEND_API_KEY: 'test', RESEND_FROM_EMAIL: 'sender@example.org',
+  }
+  const input = { to_email: 'Buyer@Example.org', subject: 'Test', body_text: 'Hello' }
+  const allowed = { id: 'lead', communication_preferences: { email_consent: true } }
+  let leads: unknown[] = []
+  let suppressionFailure = false
+  let providerCalls = 0
+  t.mock.method(globalThis, 'fetch', async (target: RequestInfo | URL) => {
+    const url = new URL(String(target))
+    if (url.hostname === 'api.resend.com') providerCalls++
+    if (url.pathname === '/rest/v1/email_suppressions' && suppressionFailure) {
+      return Response.json({ message: 'Suppression check unavailable' }, { status: 503 })
+    }
+    if (url.pathname === '/rest/v1/leads') {
+      assert.equal(url.searchParams.get('workspace_id'), 'eq.' + WORKSPACE_ID)
+      assert.equal(url.searchParams.get('email_normalized'), 'eq.buyer@example.org')
+      return Response.json(leads)
+    }
+    return Response.json([])
+  })
+  const send = () => dispatchWorkspaceEmail({ env, workspaceId: WORKSPACE_ID, input })
+  for (leads of [[], [allowed, { id: 'duplicate' }], [{ id: 'lead', communication_preferences: { whatsapp_consent: true } }]]) {
+    await assert.rejects(send, { code: 'MISSING_CHANNEL_CONSENT' })
+  }
+  leads = [{ ...allowed, opt_out: true }]
+  await assert.rejects(send, { code: 'EMAIL_SUPPRESSED' })
+  leads = [allowed]
+  suppressionFailure = true
+  await assert.rejects(send, { status: 503 })
+  assert.equal(providerCalls, 0)
+})
 
 test('Email Channel: Config, Templates, Inbound-to-Lead, Outbound, Bounce, and Suppression', async () => {
   // 1. Core config accessible without any premium entitlement
@@ -131,7 +166,19 @@ test('Email Channel: Config, Templates, Inbound-to-Lead, Outbound, Bounce, and S
 
   // 4. Outbound email dispatch + idempotency + bounce webhook -> suppression
   const outIdem = `out-idem-${Date.now()}`
-  const targetEmail = `bounce-target-${Date.now()}@example.com`
+  const targetEmail = 'marcus.vance@vancerealty.com' // Demo lead with explicit email consent
+  for (const recipient of [
+    { to_email: inboundPayload.from_email },
+    { to_email: 'unknown@example.com', lead_id: 'lead-re-1' },
+    { to_email: targetEmail, lead_id: in1Json.data.lead_id },
+  ]) {
+    const denied = await app.request('/api/v1/email-channel/send', {
+      method: 'POST', headers: CLIENT_HEADERS,
+      body: JSON.stringify({ ...recipient, subject: 'Test', body_text: 'Test', skip_consent_check: true, email_consent: true }),
+    }, DEMO_ENV)
+    assert.equal(denied.status, 409)
+    assert.equal((await denied.json() as { error: { code: string } }).error.code, 'MISSING_CHANNEL_CONSENT')
+  }
   const outRes = await app.request(
     '/api/v1/email-channel/send',
     {
@@ -196,6 +243,7 @@ test('Email Channel: Config, Templates, Inbound-to-Lead, Outbound, Bounce, and S
     DEMO_ENV
   )
   assert.equal(blockedSend.status, 409)
+  assert.equal((await blockedSend.json() as { error: { code: string } }).error.code, 'EMAIL_SUPPRESSED')
 
   // 5. Public 1-click unsubscribe requires a valid signed token
   const unsubEmail = `unsub-${Date.now()}@example.com`

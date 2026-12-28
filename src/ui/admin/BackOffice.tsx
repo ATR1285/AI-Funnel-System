@@ -8,6 +8,7 @@ import {
 import { RevenueTrendChart, RetentionSegmentedBars } from '../components/Charts'
 import { PanelSkeleton } from '../components/SkeletonLoader'
 import { api } from '../App'
+import { CampaignCard, type Campaign } from '../components/Campaigns'
 
 const BusinessDnaPanel = lazy(() => import('../components/BusinessDnaPanel').then(m => ({ default: m.BusinessDnaPanel })))
 const IntegrationHub = lazy(() => import('./IntegrationHub').then(m => ({ default: m.IntegrationHub })))
@@ -413,7 +414,7 @@ export function BackOffice({
 
   const campaignsQuery = useQuery({
     queryKey: ['admin-campaigns', selectedWsId],
-    queryFn: () => api<Array<{ id: string; name: string; objective: string; direction: 'inbound' | 'outbound'; channel: string; client_approved: boolean; status: string; created_at: string }>>('/campaigns', { headers: { 'X-Workspace-Id': selectedWsId } }),
+    queryFn: () => api<Campaign[]>('/campaigns', { headers: { 'X-Workspace-Id': selectedWsId } }),
   })
 
   const workflowExecutionsQuery = useQuery({
@@ -1205,59 +1206,7 @@ export function BackOffice({
             </div>
             <div className="ws-cards-list">
               {(campaignsQuery.data ?? []).map(cm => (
-                <div key={cm.id} className="ws-manage-card">
-                  <div>
-                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                      <span className="status-pill pill-purple">{cm.direction}</span>
-                      <strong>{cm.name}</strong>
-                      <span className={`status-pill ${cm.status === 'active' ? 'pill-green' : cm.status === 'stopped' ? 'pill-rose' : 'pill-amber'}`}>{cm.status}</span>
-                      <span className={`status-pill ${cm.client_approved ? 'pill-green' : 'pill-amber'}`}>{cm.client_approved ? 'Approved' : 'Unapproved'}</span>
-                    </div>
-                    <small style={{ color: '#64748b' }}>{cm.objective} · Channel: {cm.channel}</small>
-                  </div>
-                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                    {!cm.client_approved && (
-                      <button
-                        type="button"
-                        className="site-btn-primary"
-                        style={{ fontSize: '12px', padding: '5px 10px' }}
-                        onClick={async () => {
-                          await api(`/campaigns/${cm.id}/approve`, { method: 'POST', headers: { 'X-Workspace-Id': selectedWsId } })
-                          qc.invalidateQueries({ queryKey: ['admin-campaigns', selectedWsId] })
-                          setNotice(`Approved & activated ${cm.name}.`)
-                        }}
-                      >
-                        Approve & Activate
-                      </button>
-                    )}
-                    {cm.client_approved && (
-                      <>
-                        <button
-                          type="button"
-                          className="secondary-button"
-                          style={{ fontSize: '12px', padding: '5px 10px' }}
-                          onClick={async () => {
-                            await api(`/campaigns/${cm.id}/status`, { method: 'POST', headers: { 'X-Workspace-Id': selectedWsId }, body: JSON.stringify({ status: cm.status === 'active' ? 'paused' : 'active' }) })
-                            qc.invalidateQueries({ queryKey: ['admin-campaigns', selectedWsId] })
-                          }}
-                        >
-                          {cm.status === 'active' ? 'Pause' : 'Resume'}
-                        </button>
-                        <button
-                          type="button"
-                          className="secondary-button"
-                          style={{ fontSize: '12px', padding: '5px 10px' }}
-                          onClick={async () => {
-                            const res = await api<{ delivery_mode: string; dispatched_count: number }>(`/campaigns/${cm.id}/dispatch`, { method: 'POST', headers: { 'X-Workspace-Id': selectedWsId } })
-                            setNotice(`Campaign dispatched (${res.delivery_mode}): ${res.dispatched_count} eligible leads.`)
-                          }}
-                        >
-                          Run Dispatch
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
+                <CampaignCard key={cm.id} campaign={cm} workspaceId={selectedWsId} refresh={() => campaignsQuery.refetch()} />
               ))}
             </div>
 

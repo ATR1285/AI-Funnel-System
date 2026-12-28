@@ -14,6 +14,7 @@ import {
 } from '../components/Charts'
 import { PanelSkeleton } from '../components/SkeletonLoader'
 import { api } from '../App'
+import { CampaignCard, CampaignForm, type Campaign } from '../components/Campaigns'
 
 const ClientWorkflowJourney = lazy(() => import('./ClientWorkflowJourney').then(m => ({ default: m.ClientWorkflowJourney })))
 const BusinessDnaPanel = lazy(() => import('../components/BusinessDnaPanel').then(m => ({ default: m.BusinessDnaPanel })))
@@ -251,7 +252,7 @@ export function ClientPortal({
 
   const campaignsQuery = useQuery({
     queryKey: ['client-campaigns'],
-    queryFn: () => api<Array<{ id: string; name: string; objective: string; direction: 'inbound' | 'outbound'; channel: string; client_approved: boolean; status: string }>>('/campaigns'),
+    queryFn: () => api<Campaign[]>('/campaigns'),
   })
 
   const tasksQuery = useQuery({
@@ -269,9 +270,6 @@ export function ClientPortal({
     queryFn: () => api<Array<{ id: string; session_key: string; utm_source?: string; landing_url?: string; linked_lead_id?: string | null; events: Array<{ event_type: string }> }>>('/visitor-sessions'),
   })
 
-  const [newCampName, setNewCampName] = useState('')
-  const [newCampDir, setNewCampDir] = useState<'inbound' | 'outbound'>('outbound')
-  const [newCampObj, setNewCampObj] = useState('')
   const [showCreateFunnel, setShowCreateFunnel] = useState(false)
   const [newFunnelName, setNewFunnelName] = useState('')
   const [newFunnelSlug, setNewFunnelSlug] = useState('')
@@ -1428,74 +1426,10 @@ export function ClientPortal({
 
             <div className="panel" style={{ padding: '20px', gridColumn: '1 / -1' }}>
               <h2 style={{ margin: '0 0 10px', fontSize: '16px' }}>Inbound & Outbound Campaigns (Approval Controlled)</h2>
-              <form
-                onSubmit={async e => {
-                  e.preventDefault()
-                  if (!newCampName.trim()) return
-                  try {
-                    await api('/campaigns', {
-                      method: 'POST',
-                      body: JSON.stringify({ name: newCampName, direction: newCampDir, objective: newCampObj || 'Lead conversion campaign', channel: 'whatsapp' }),
-                    })
-                    qc.invalidateQueries({ queryKey: ['client-campaigns'] })
-                    setNewCampName('')
-                    setNewCampObj('')
-                    setNotice('Campaign created as draft.')
-                  } catch (err) {
-                    setNotice(err instanceof Error ? err.message : 'Failed to create campaign.')
-                  }
-                }}
-                style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '14px' }}
-              >
-                <input required value={newCampName} onChange={e => setNewCampName(e.target.value)} placeholder="Campaign name..." style={{ flex: 1, minWidth: '180px', padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1' }} />
-                <select value={newCampDir} onChange={e => setNewCampDir(e.target.value as 'inbound' | 'outbound')} style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1' }}>
-                  <option value="inbound">Inbound</option>
-                  <option value="outbound">Outbound (Requires Approval)</option>
-                </select>
-                <input value={newCampObj} onChange={e => setNewCampObj(e.target.value)} placeholder="Objective..." style={{ flex: 1, minWidth: '180px', padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1' }} />
-                <button type="submit" className="site-btn-primary">Create Campaign</button>
-              </form>
+              <CampaignForm refresh={() => campaignsQuery.refetch()} />
               <div className="ws-cards-list">
                 {(campaignsQuery.data ?? []).map(cm => (
-                  <div key={cm.id} className="ws-manage-card">
-                    <div>
-                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                        <span className="status-pill pill-purple">{cm.direction}</span>
-                        <strong>{cm.name}</strong>
-                        <span className={`status-pill ${cm.status === 'active' ? 'pill-green' : 'pill-amber'}`}>{cm.status}</span>
-                      </div>
-                      <small style={{ color: '#64748b' }}>{cm.objective} · {cm.channel} · {cm.client_approved ? 'Client Approved' : 'Awaiting Approval'}</small>
-                    </div>
-                    <div style={{ display: 'flex', gap: '6px' }}>
-                      {!cm.client_approved && (
-                        <button
-                          type="button"
-                          className="site-btn-primary"
-                          style={{ fontSize: '11px', padding: '5px 10px' }}
-                          onClick={async () => {
-                            await api(`/campaigns/${cm.id}/approve`, { method: 'POST' })
-                            qc.invalidateQueries({ queryKey: ['client-campaigns'] })
-                            setNotice(`Approved & activated ${cm.name}.`)
-                          }}
-                        >
-                          Approve & Start
-                        </button>
-                      )}
-                      {cm.client_approved && (
-                        <button
-                          type="button"
-                          className="secondary-button"
-                          style={{ fontSize: '11px', padding: '5px 10px' }}
-                          onClick={async () => {
-                            await api(`/campaigns/${cm.id}/status`, { method: 'POST', body: JSON.stringify({ status: cm.status === 'active' ? 'paused' : 'active' }) })
-                            qc.invalidateQueries({ queryKey: ['client-campaigns'] })
-                          }}
-                        >
-                          {cm.status === 'active' ? 'Pause' : 'Resume'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
+                  <CampaignCard key={cm.id} campaign={cm} refresh={() => campaignsQuery.refetch()} />
                 ))}
               </div>
             </div>
@@ -1738,87 +1672,10 @@ export function ClientPortal({
             <p style={{ margin: '0 0 14px', fontSize: '13px', color: '#64748b' }}>
               Outbound campaigns require explicit client approval before activation or dispatch.
             </p>
-            <form
-              onSubmit={async e => {
-                e.preventDefault()
-                if (!newCampName.trim()) return
-                try {
-                  await api('/campaigns', {
-                    method: 'POST',
-                    body: JSON.stringify({ name: newCampName, direction: newCampDir, objective: newCampObj || 'Lead conversion campaign', channel: 'whatsapp' }),
-                  })
-                  qc.invalidateQueries({ queryKey: ['client-campaigns'] })
-                  setNewCampName('')
-                  setNewCampObj('')
-                  setNotice('Campaign created as draft.')
-                } catch (err) {
-                  setNotice(err instanceof Error ? err.message : 'Failed to create campaign.')
-                }
-              }}
-              style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '14px' }}
-            >
-              <input required value={newCampName} onChange={e => setNewCampName(e.target.value)} placeholder="Campaign name..." style={{ flex: 1, minWidth: '180px', padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1' }} />
-              <select value={newCampDir} onChange={e => setNewCampDir(e.target.value as 'inbound' | 'outbound')} style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1' }}>
-                <option value="inbound">Inbound</option>
-                <option value="outbound">Outbound (Requires Approval)</option>
-              </select>
-              <input value={newCampObj} onChange={e => setNewCampObj(e.target.value)} placeholder="Objective..." style={{ flex: 1, minWidth: '180px', padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1' }} />
-              <button type="submit" className="site-btn-primary">Create Campaign</button>
-            </form>
+            <CampaignForm refresh={() => campaignsQuery.refetch()} />
             <div className="ws-cards-list">
               {(campaignsQuery.data ?? []).map(cm => (
-                <div key={cm.id} className="ws-manage-card">
-                  <div>
-                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                      <span className="status-pill pill-purple">{cm.direction}</span>
-                      <strong>{cm.name}</strong>
-                      <span className={`status-pill ${cm.status === 'active' ? 'pill-green' : 'pill-amber'}`}>{cm.status}</span>
-                    </div>
-                    <small style={{ color: '#64748b' }}>{cm.objective} · {cm.channel} · {cm.client_approved ? 'Client Approved' : 'Awaiting Approval'}</small>
-                  </div>
-                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                    {!cm.client_approved && (
-                      <button
-                        type="button"
-                        className="site-btn-primary"
-                        style={{ fontSize: '11px', padding: '5px 10px' }}
-                        onClick={async () => {
-                          await api(`/campaigns/${cm.id}/approve`, { method: 'POST' })
-                          qc.invalidateQueries({ queryKey: ['client-campaigns'] })
-                          setNotice(`Approved & activated ${cm.name}.`)
-                        }}
-                      >
-                        Approve & Start
-                      </button>
-                    )}
-                    {cm.client_approved && (
-                      <>
-                        <button
-                          type="button"
-                          className="secondary-button"
-                          style={{ fontSize: '11px', padding: '5px 10px' }}
-                          onClick={async () => {
-                            await api(`/campaigns/${cm.id}/status`, { method: 'POST', body: JSON.stringify({ status: cm.status === 'active' ? 'paused' : 'active' }) })
-                            qc.invalidateQueries({ queryKey: ['client-campaigns'] })
-                          }}
-                        >
-                          {cm.status === 'active' ? 'Pause' : 'Resume'}
-                        </button>
-                        <button
-                          type="button"
-                          className="secondary-button"
-                          style={{ fontSize: '11px', padding: '5px 10px' }}
-                          onClick={async () => {
-                            const res = await api<{ delivery_mode: string; dispatched_count: number }>(`/campaigns/${cm.id}/dispatch`, { method: 'POST' })
-                            setNotice(`Dispatched (${res.delivery_mode}): ${res.dispatched_count} eligible leads.`)
-                          }}
-                        >
-                          Run Dispatch
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
+                <CampaignCard key={cm.id} campaign={cm} refresh={() => campaignsQuery.refetch()} />
               ))}
             </div>
           </div>

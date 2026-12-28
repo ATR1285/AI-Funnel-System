@@ -1,4 +1,6 @@
 import { ResendEmailProvider } from './email-provider.ts'
+import { hasChannelConsent } from './channel-consent.ts'
+import { campaignBlockReason, campaignPhone, campaignSuppressions } from './campaign-dispatch.ts'
 import { sendMetaWhatsAppMessage, type IntegrationsEnv } from './integrations.ts'
 import { canProceedToFollowUp, computeRetryBackoffMinutes } from '../../packages/automations/src/index.ts'
 import { logEvent } from './logger.ts'
@@ -36,6 +38,9 @@ type DbLead = {
   name: string
   email_normalized: string | null
   phone?: string | null
+  phone_normalized?: string | null
+  stage?: string
+  archived_at?: string | null
   whatsapp_number?: string | null
   company: string
   opt_out?: boolean
@@ -271,10 +276,9 @@ async function executeFollowupStep(env: DispatchEnv, action: Action) {
     leadId,
     typeof action.payload.conversation_id === 'string' ? action.payload.conversation_id : undefined
   )
-  const hasConsent = channel === 'email' ? preferences.email_consent === true : channel === 'whatsapp' ? preferences.whatsapp_consent !== false : true
   const policy = canProceedToFollowUp({
     channel,
-    hasConsent,
+    hasConsent: hasChannelConsent(channel, preferences),
     optedOut: lead.opt_out === true || preferences.opted_out === true,
     conversationStatus,
     isDemoWorkspace,
@@ -432,14 +436,9 @@ async function executeAppointmentReminder(env: DispatchEnv, action: Action) {
   const suppressed = suppressionRows.some(row =>
     row.channel === 'all' || row.channel === suppressionChannel
   ) || emailSuppressionRows.length > 0
-  const hasConsent = channel === 'email'
-    ? preferences.email_consent === true
-    : channel === 'whatsapp'
-      ? preferences.whatsapp_consent === true
-      : true
   const policy = canProceedToFollowUp({
     channel: effectiveChannel,
-    hasConsent,
+    hasConsent: hasChannelConsent(effectiveChannel, preferences),
     optedOut: lead.opt_out === true || preferences.opted_out === true,
     suppressed,
     conversationStatus,
@@ -565,15 +564,11 @@ async function executeDirectMessage(env: DispatchEnv, action: Action, channel: '
     throw Object.assign(new Error('Direct dispatch payload requires lead_id and body.'), { permanent: true })
   }
 
-  const leadRows = await db<DbLead[]>(env, `/rest/v1/leads?select=id,name,email_normalized,phone,whatsapp_number,company,opt_out,communication_preferences&id=eq.${encodeURIComponent(leadId)}&workspace_id=eq.${action.workspace_id}&limit=1`)
+  const leadRows = await db<DbLead[]>(env, `/rest/v1/leads?select=id,name,email_normalized,phone_normalized,phone,whatsapp_number,company,opt_out,stage,archived_at,communication_preferences&id=eq.${encodeURIComponent(leadId)}&workspace_id=eq.${action.workspace_id}&limit=1`)
   const lead = leadRows[0]
   if (!lead) throw Object.assign(new Error('Lead record was removed.'), { permanent: true })
   const isDemoWorkspace = env.DEMO_MODE === 'true'
   const preferences = lead.communication_preferences ?? {}
-  const hasConsent =
-    channel === 'email'
-      ? preferences.email_consent !== false
-      : preferences.whatsapp_consent !== false
   const conversationStatus = await resolveAuthoritativeConversationStatus(
     env,
     action.workspace_id,
@@ -582,7 +577,7 @@ async function executeDirectMessage(env: DispatchEnv, action: Action, channel: '
   )
   const directPolicy = canProceedToFollowUp({
     channel,
-    hasConsent,
+    hasConsent: hasChannelConsent(channel, preferences),
     optedOut: lead.opt_out === true || preferences.opted_out === true,
     conversationStatus,
     isDemoWorkspace,
@@ -590,6 +585,35 @@ async function executeDirectMessage(env: DispatchEnv, action: Action, channel: '
   if (!directPolicy.allowed) {
     await settle(env, action, 'cancelled', directPolicy.reasonCode.toLowerCase())
     return
+  }
+
+  const campaignId = action.payload.campaign_id
+  if (typeof campaignId === 'string') {
+    const scope = encodeURIComponent(action.workspace_id)
+    const [campaign] = await db<Array<{ status: string; channel: string; direction: string; client_approved: boolean }>>(
+      env, `/rest/v1/campaigns?select=status,channel,direction,client_approved&workspace_id=eq.${scope}&id=eq.${encodeURIComponent(campaignId)}&limit=1`
+    )
+    if (!campaign?.client_approved || campaign.channel !== channel || campaign.direction !== 'outbound' ||
+        !['paused', 'active'].includes(campaign.status)) {
+      return settle(env, action, 'cancelled', 'campaign_inactive')
+    }
+    if (campaign.status === 'paused') {
+      // Keep the original job and its key for resume, without consuming a delivery attempt.
+      await db(env, `/rest/v1/scheduled_actions?id=eq.${action.id}&workspace_id=eq.${scope}&state=eq.running`, {
+        method: 'PATCH',
+        body: JSON.stringify({ state: 'pending', run_at: new Date(Date.now() + 60000).toISOString(),
+          attempts: Math.max(0, action.attempts - 1), locked_until: null, claimed_by: null, updated_at: new Date().toISOString() }),
+      })
+      return
+    }
+    const [workspace] = await db<Array<{ is_demo: boolean; status: string }>>(env,
+      `/rest/v1/workspaces?select=is_demo,status&id=eq.${scope}&limit=1`)
+    if (isDemoWorkspace || workspace?.is_demo !== false || workspace.status !== 'active') {
+      return settle(env, action, 'cancelled', 'workspace_not_live')
+    }
+    if (lead.archived_at) return settle(env, action, 'cancelled', 'lead_archived')
+    const reason = campaignBlockReason(lead, channel, await campaignSuppressions(env, action.workspace_id, channel))
+    if (reason) return settle(env, action, 'cancelled', reason.toLowerCase())
   }
 
   let providerReference = ''
@@ -609,7 +633,7 @@ async function executeDirectMessage(env: DispatchEnv, action: Action, channel: '
     })
     providerReference = res.providerReference
   } else {
-    const phone = lead.whatsapp_number || lead.phone
+    const phone = campaignPhone(lead)
     if (!phone) throw Object.assign(new Error('Lead has no WhatsApp/phone number.'), { permanent: true })
     if (!env.META_WHATSAPP_TOKEN || !env.META_WHATSAPP_PHONE_ID) {
       throw Object.assign(new Error('WhatsApp delivery credentials are not configured.'), { permanent: true })
