@@ -639,6 +639,7 @@ describe('Pipeline Graphs via Stub Provider', () => {
       leadName: 'Sam',
       serviceInquiry: 'General villa enquiry',
       autoBookThreshold: 95,
+      channelConsent: true,
     })
     console.log(
       `[PIPE lead-low-score] trace=${JSON.stringify(res.trace.map(t => t.node))} qual=${res.qualificationStatus} score=${res.scoring?.score} nextStep=${res.nextStep} shouldSend=${res.followUp?.should_send} providerCalls=${captured.length}`
@@ -704,6 +705,7 @@ describe('Pipeline Graphs via Stub Provider', () => {
       optedOut: false,
       attemptNumber: 1,
       channel: 'whatsapp',
+      channelConsent: true,
     })
     console.log(
       `[PIPE recovery-eligible] trace=${JSON.stringify(eligRes.trace.map(t => t.node))} eligible=${eligRes.eligibleForOutreach} status=${eligRes.noShowRecovery?.recovery_status} policyAllowed=${eligRes.followUpEligibility?.allowed} providerCalls=${capElig.length}`
@@ -719,6 +721,7 @@ describe('Pipeline Graphs via Stub Provider', () => {
       optedOut: false,
       attemptNumber: 1,
       channel: 'whatsapp',
+      channelConsent: true,
     })
     console.log(
       `[PIPE recovery-ineligible] trace=${JSON.stringify(ineligRes.trace.map(t => t.node))} eligible=${ineligRes.eligibleForOutreach} status=${ineligRes.noShowRecovery?.recovery_status} hasFollowUp=${Boolean(ineligRes.followUp)} providerCalls=${capInelig.length}`
@@ -727,6 +730,6 @@ describe('Pipeline Graphs via Stub Provider', () => {
     assert.equal(eligRes.followUp, undefined)
     assert.equal(eligRes.followUpEligibility?.allowed, true)
     assert.equal(ineligRes.eligibleForOutreach, false)
-    assert.equal(ineligRes.followUpEligibility, undefined)
+    assert.equal(ineligRes.followUpEligibility?.allowed, true)
   })
 })

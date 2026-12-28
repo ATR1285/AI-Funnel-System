@@ -107,7 +107,7 @@ export async function runNoShowRecoveryAgent(
       const allowed = res.output.eligible && res.output.recovery_status === 'scheduled'
       return {
         output: allowed
-          ? res.output
+          ? { ...res.output, recommended_channel: safeInput.channel }
           : { ...res.output, eligible: false, message_body: '', offer_reschedule: false },
         validationStatus: 'validated',
         inputTokens: res.inputTokens ?? 0,

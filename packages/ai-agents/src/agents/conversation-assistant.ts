@@ -15,15 +15,26 @@ export const conversationAssistantInputSchema = z.object({
     sender_type: z.string().trim().min(1).max(32),
     content: z.string().max(2000),
   })).max(20).default([]),
+  qualificationContext: z.object({
+    missingInformation: z.array(z.string().trim().min(1).max(160)).max(20).default([]),
+    nextQuestion: z.string().trim().min(1).max(500).optional(),
+  }).optional(),
   optedOut: z.boolean().default(false),
 })
 
 export const conversationAssistantOutputSchema = z.object({
   reply_text: z.string().min(1),
   intent: z.enum(['enquiry', 'pricing_question', 'booking_request', 'objection', 'opt_out', 'human_request', 'general']),
-  extracted_fields: z.record(z.string(), z.unknown()),
-  objections_detected: z.array(z.string()),
-  buying_signals: z.array(z.string()),
+  extracted_fields: z.record(
+    z.string().min(1).max(100),
+    z.union([z.string().max(2000), z.number().finite(), z.boolean(), z.null()])
+  ).superRefine((fields, ctx) => {
+    if (Object.keys(fields).length > 50) {
+      ctx.addIssue({ code: 'custom', message: 'A maximum of 50 extracted fields is allowed.' })
+    }
+  }),
+  objections_detected: z.array(z.string().max(300)).max(20),
+  buying_signals: z.array(z.string().max(300)).max(20),
   booking_intent: z.boolean(),
   opt_out_detected: z.boolean(),
   requires_human: z.boolean(),
@@ -99,6 +110,9 @@ export async function runConversationAssistantAgent(
         model: ctx.model,
         systemPrompt: [
           getAgentSystemPrompt('conversation-assistant'),
+          input.qualificationContext?.nextQuestion
+            ? `Qualification follow-up: ask this missing-information question directly and do not replace it with a generic question: ${input.qualificationContext.nextQuestion}`
+            : '',
           'Do not claim that an opt-out or preference change has been saved. The platform handles that separately.',
           ctx.businessDna ? `Approved Business DNA: ${JSON.stringify(ctx.businessDna)}` : '',
           ctx.knowledgeSnippets?.length ? `Approved Knowledge: ${JSON.stringify(ctx.knowledgeSnippets.slice(0, 5))}` : '',
@@ -145,10 +159,15 @@ export async function runConversationAssistantAgent(
   const businessName = ctx.businessDna?.business_profile.business_name ?? 'our team'
   const bookingIntent = /\b(book|schedule|appointment|slot|visit|meeting|demo|consult)\b/i.test(lower)
   const pricingIntent = /\b(price|pricing|cost|fee|budget|how much)\b/i.test(lower)
+  const qualificationQuestion = input.qualificationContext?.nextQuestion
+    ? sanitizeUntrustedText(input.qualificationContext.nextQuestion, 500)
+    : undefined
 
   return {
     output: {
-      reply_text: bookingIntent
+      reply_text: qualificationQuestion
+        ? `Thanks ${input.leadName}. ${qualificationQuestion}`
+        : bookingIntent
         ? `Thanks ${input.leadName}! We would be happy to arrange an appointment with ${businessName}. What day and time window works best for you?`
         : pricingIntent
           ? `Thanks for asking, ${input.leadName}. Pricing with ${businessName} depends on your exact scope (${ctx.businessDna?.services_and_products.pricing_notes || 'tailored packages available'}). Could you share your requirements and target timeline?`

@@ -192,12 +192,13 @@ test('LangGraph Multi-Agent Pipelines: onboarding and recovery workflows cover a
     missedAt: new Date().toISOString(),
     verifiedNoShow: true,
     channel: 'whatsapp',
+    channelConsent: true,
   })
   assert.equal(recovery.eligibleForOutreach, true)
   assert.equal(recovery.noShowRecovery?.recovery_status, 'scheduled')
   assert.equal(recovery.followUp, undefined)
   assert.equal(recovery.followUpEligibility?.allowed, true)
-  assert.deepEqual(recovery.trace.map(t => t.node), ['policy_guard', 'no-show-recovery', 'recovery_eligibility_gate'])
+  assert.deepEqual(recovery.trace.map(t => t.node), ['policy_guard', 'recovery_preflight_gate', 'no-show-recovery', 'recovery_eligibility_gate'])
 
   const recoveryApi = await app.request('/api/v1/ai-agents/pipeline/run', {
     method: 'POST',
@@ -340,8 +341,8 @@ test('LangGraph Multi-Agent Pipeline: coordinates qualification, scoring, conver
   assert.deepEqual(bookingFlow.trace.map(t => t.node), [
     'policy_guard',
     'lead-qualification',
-    'lead-scoring',
     'conversation-assistant',
+    'lead-scoring',
     'booking_eligibility_gate',
     'platform_booking_validation',
     'booking-assistant',

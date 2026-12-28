@@ -443,25 +443,56 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           nextStep: result.requiresClientApproval ? 'requires_client_approval' : 'completed',
           inputTokens: result.totalInputTokens ?? 0,
           outputTokens: result.totalOutputTokens ?? 0,
-          validationStatus: 'validated',
+          validationStatus: result.validationStatus,
           traceNodes: result.trace?.map((t) => t.node),
         })
         return c.json({ data: { ...result, executionId } }, 201)
       }
 
       if (body.pipelineType === 'recovery') {
+        const recoveryChannel = body.channel === 'email' ? 'email' : 'whatsapp'
+        let recoveryPrefs: Record<string, unknown> = {}
+        let recoveryOptedOut = Boolean(body.optedOut)
+        let recoverySuppressed = Boolean(body.suppressed)
+        if (body.leadId) {
+          let recoveryLead: Record<string, any> | undefined
+          if (!configured(env)) {
+            recoveryLead = deps.memoryLeads.find(
+              (lead) => lead.id === body.leadId && lead.workspace_id === actor.workspaceId
+            )
+          } else {
+            const rows = await supabaseRequest<Array<Record<string, any>>>(
+              env,
+              actor.accessToken,
+              `/rest/v1/leads?select=id,opt_out,communication_preferences&id=eq.${encodeURIComponent(body.leadId)}&workspace_id=eq.${actor.workspaceId}&limit=1`
+            )
+            recoveryLead = rows[0]
+          }
+          if (!recoveryLead) {
+            return c.json({ error: { code: 'LEAD_NOT_FOUND', message: 'Lead not found in this workspace.' } }, 404)
+          }
+          recoveryPrefs = (recoveryLead.communication_preferences ?? {}) as Record<string, unknown>
+          recoveryOptedOut = recoveryOptedOut || recoveryLead.opt_out === true || recoveryPrefs.opted_out === true
+        }
+        const recoveryConsent = recoveryChannel === 'email'
+          ? (typeof recoveryPrefs.email_consent === 'boolean'
+              ? recoveryPrefs.email_consent
+              : configured(env) ? undefined : body.channelConsent)
+          : (typeof recoveryPrefs.whatsapp_consent === 'boolean'
+              ? recoveryPrefs.whatsapp_consent
+              : configured(env) ? undefined : body.channelConsent)
         const result = await runRecoveryPipelineGraph(ctx, {
           leadId: body.leadId,
           leadName: body.leadName || 'Prospect',
           appointmentTitle: body.appointmentTitle,
           missedAt: body.missedAt || new Date().toISOString(),
           verifiedNoShow: Boolean(body.verifiedNoShow),
-          optedOut: body.optedOut,
-          suppressed: body.suppressed,
-          channelConsent: body.channelConsent,
+          optedOut: recoveryOptedOut,
+          suppressed: recoverySuppressed,
+          channelConsent: recoveryConsent,
           hasConfirmedAppointment: body.hasConfirmedAppointment,
           attemptNumber: body.attemptNumber,
-          channel: body.channel === 'email' ? 'email' : 'whatsapp',
+          channel: recoveryChannel,
           messagesSentLast24h: body.messagesSentLast24h,
           maxMessagesPer24h: body.maxMessagesPer24h,
           currentHourUtc: body.currentHourUtc,
@@ -487,7 +518,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
             : (result.noShowRecovery?.recovery_status ?? 'completed'),
           inputTokens: result.totalInputTokens ?? 0,
           outputTokens: result.totalOutputTokens ?? 0,
-          validationStatus: 'validated',
+          validationStatus: result.validationStatus,
           channel: body.channel === 'email' ? 'email' : 'whatsapp',
           traceNodes: result.trace?.map((t) => t.node),
         })
@@ -639,7 +670,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
         nextStep: result.nextStep,
         inputTokens: result.totalInputTokens ?? 0,
         outputTokens: result.totalOutputTokens ?? 0,
-        validationStatus: 'validated',
+        validationStatus: result.validationStatus,
         channel: resolvedChannel,
         traceNodes: result.trace?.map((t) => t.node),
       })

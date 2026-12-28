@@ -172,10 +172,11 @@ test('Phase 2 Routing — disqualified lead stops before scoring, booking, and f
     latestMessage: 'Please book me a call tomorrow!',
   })
   assert.equal(result.qualification?.classification, 'unqualified')
-  assert.equal(result.scoring, undefined)
+  assert.ok(result.scoring)
+  assert.equal(result.conversation, undefined)
   assert.equal(result.booking, undefined)
   assert.equal(result.followUp, undefined)
-  assert.equal(result.nextStep, 'disqualified_stop')
+  assert.equal(result.nextStep, 'human_handover')
 })
 
 test('Phase 2 Routing — opted-out or suppressed lead stops immediately at policy guard', async () => {
@@ -227,6 +228,7 @@ test('Phase 2 Routing — already confirmed appointment blocks booking and follo
     minimumBudget: 1_000_000,
     timelineDays: 30,
     hasConfirmedAppointment: true,
+    channelConsent: true,
   })
   assert.equal(result.bookingEligibility?.allowed, false)
   assert.equal(result.bookingEligibility?.reasonCode, 'ALREADY_BOOKED')
@@ -418,10 +420,11 @@ test('Phase 5 API — POST /ai-agents/pipeline/run enforces policies end-to-end'
     demoEnv
   )
   assert.equal(disqRes.status, 201)
-  const disqBody = (await disqRes.json()) as { data: { nextStep: string; booking?: unknown; scoring?: unknown } }
-  assert.equal(disqBody.data.nextStep, 'disqualified_stop')
+  const disqBody = (await disqRes.json()) as { data: { nextStep: string; booking?: unknown; scoring?: unknown; conversation?: unknown } }
+  assert.equal(disqBody.data.nextStep, 'human_handover')
+  assert.equal(disqBody.data.conversation, undefined)
   assert.equal(disqBody.data.booking, undefined)
-  assert.equal(disqBody.data.scoring, undefined)
+  assert.ok(disqBody.data.scoring)
 
   const optOutRes = await app.request(
     '/api/v1/ai-agents/pipeline/run',

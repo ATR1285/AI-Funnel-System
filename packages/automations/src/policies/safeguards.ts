@@ -308,7 +308,8 @@ export function canProceedToFollowUp(
 
   const baseDecision = evaluateAutomationPolicy({
     channel: input.channel,
-    hasConsent: input.hasConsent ?? true,
+    // Consent is an authorization signal: missing/unknown must fail closed.
+    hasConsent: input.hasConsent ?? false,
     optedOut: Boolean(input.optedOut),
     suppressed: Boolean(input.suppressed),
     conversationStatus: input.conversationStatus,

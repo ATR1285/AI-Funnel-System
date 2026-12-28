@@ -391,7 +391,7 @@ test('Phase 3 Audit — Orchestration Scenarios A-D & Guardrails (qualified, dis
   // Onboarding & Recovery pipelines
   const onb = await runOnboardingPipelineGraph(baseCtx, { businessName: 'Kovai Prime Homes' })
   assert.equal(onb.requiresClientApproval, true)
-  const rec = await runRecoveryPipelineGraph(baseCtx, { leadName: 'Arjun', missedAt: new Date().toISOString(), verifiedNoShow: true })
+  const rec = await runRecoveryPipelineGraph(baseCtx, { leadName: 'Arjun', missedAt: new Date().toISOString(), verifiedNoShow: true, channelConsent: true })
   assert.equal(rec.noShowRecovery?.recovery_status, 'scheduled')
 
   // Pending DNA blocked by policy guard
@@ -457,9 +457,10 @@ test('Phase 3 Audit — Unqualified Lead with Booking Intent & Pending DNA Snaps
     requestedSlot: 'Sunday 10am',
   })
   assert.equal(unqualBooking.qualification?.classification, 'unqualified')
-  assert.equal(unqualBooking.scoring, undefined)
+  assert.ok(unqualBooking.scoring)
   assert.equal(unqualBooking.booking, undefined)
-  assert.equal(unqualBooking.nextStep, 'disqualified_stop')
+  assert.equal(unqualBooking.conversation, undefined)
+  assert.equal(unqualBooking.nextStep, 'human_handover')
 
   // Phase 3.1 fixed behavior: pending DNA edit continues using last approved v1 snapshot
   const submitRes = await app.request('/api/v1/business-dna', {

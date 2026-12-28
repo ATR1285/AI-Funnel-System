@@ -62,6 +62,7 @@ export interface LeadPipelineInput {
   leadLifecycleStage?: string
   autoBookThreshold?: number
   messagesExchanged?: number
+  sourceQualityScore?: number
   messagesSentLast24h?: number
   maxMessagesPer24h?: number
   currentHourUtc?: number
@@ -76,6 +77,7 @@ export interface LeadPipelineInput {
 
 export interface LeadPipelineResult {
   orchestrationEngine: 'langgraph'
+  validationStatus: 'validated' | 'fallback'
   leadId?: string
   conversationId?: string
   qualification?: LeadQualificationOutput
@@ -143,6 +145,10 @@ const LeadPipelineAnnotation = Annotation.Root({
     reducer: (prev, next) => [...prev, ...next],
     default: () => [],
   }),
+  usedFallback: Annotation<boolean>({
+    reducer: (prev, next) => prev || next,
+    default: () => false,
+  }),
 })
 
 type PipelineState = typeof LeadPipelineAnnotation.State
@@ -207,6 +213,7 @@ function buildLeadPipelineGraph() {
         const valid = VALID_QUAL_STATUSES.has(qualStatus)
         return {
           qualification: res.output,
+          usedFallback: res.validationStatus === 'fallback',
           qualificationStatus: valid ? qualStatus : undefined,
           qualificationScore: res.evaluation.score,
           scoreBreakdown: res.evaluation.score_breakdown,
@@ -233,6 +240,7 @@ function buildLeadPipelineGraph() {
         const handover = shouldHandoverToHuman({ qualificationValid: false, agentFailures: 1 })
         return {
           handoverDecision: handover,
+          usedFallback: true,
           nextStep: 'human_handover' as const,
           trace: [{
             node: 'lead-qualification',
@@ -260,17 +268,21 @@ function buildLeadPipelineGraph() {
         financingStatus: state.input.financingStatus,
         answers: state.input.answers ?? {},
         messagesExchanged: state.input.messagesExchanged ?? 1,
-        sourceQualityScore: 7,
+        sourceQualityScore: state.input.sourceQualityScore ?? 7,
         hoursSinceLastActivity: state.input.hoursSinceLastActivity ?? 0,
         hasOptedIn: !state.input.optedOut,
-        buyingSignals: state.qualification?.evidence ?? [],
-        objections: [],
+        buyingSignals: [
+          ...(state.qualification?.evidence ?? []),
+          ...(state.conversation?.buying_signals ?? []),
+        ],
+        objections: state.conversation?.objections_detected ?? [],
       }
       const calibratedCtx = withCalibratedThinking('lead-scoring', state.ctx, scoreInput, 1)
       assertAgentPolicy('lead-scoring', calibratedCtx)
       const res = await runLeadScoringAgent(calibratedCtx, scoreInput, state.dnaEvaluation)
       return {
         scoring: res.output,
+        usedFallback: res.validationStatus === 'fallback',
         totalInputTokens: res.inputTokens,
         totalOutputTokens: res.outputTokens,
         trace: [{
@@ -343,6 +355,12 @@ function buildLeadPipelineGraph() {
         direction: 'inbound' as const,
         latestMessage: state.input.latestMessage || state.input.serviceInquiry || 'Hello',
         history,
+        qualificationContext: state.qualification
+          ? {
+              missingInformation: state.qualification.missing_information,
+              nextQuestion: state.qualification.next_question,
+            }
+          : undefined,
         optedOut: Boolean(state.input.optedOut),
       }
       const calibratedCtx = withCalibratedThinking('conversation-assistant', state.ctx, convoInput, 2)
@@ -355,6 +373,7 @@ function buildLeadPipelineGraph() {
           : state.nextStep
       return {
         conversation: res.output,
+        usedFallback: res.validationStatus === 'fallback',
         conversationVisited: true,
         nextStep,
         totalInputTokens: res.inputTokens,
@@ -364,6 +383,76 @@ function buildLeadPipelineGraph() {
           status: 'completed' as const,
           detail: `intent=${res.output.intent}, booking_intent=${res.output.booking_intent}, requires_human=${res.output.requires_human}, history_len=${history.length}`,
         }],
+      }
+    })
+    .addNode('requalify_from_conversation', async (state: PipelineState) => {
+      const answers = {
+        ...(state.input.answers ?? {}),
+        ...(state.conversation?.extracted_fields ?? {}),
+      }
+      const qualInput: LeadQualificationInput = {
+        leadId: state.input.leadId,
+        leadName: state.input.leadName,
+        email: state.input.email,
+        phone: state.input.phone,
+        serviceInquiry: state.input.serviceInquiry,
+        budgetText: state.input.budgetText,
+        budgetNumeric: state.input.budgetNumeric,
+        location: state.input.location,
+        timelineText: state.input.timelineText,
+        timelineDays: state.input.timelineDays,
+        financingStatus: state.input.financingStatus,
+        answers,
+        rules: state.input.rules ?? {
+          minimum_budget: state.input.minimumBudget,
+          required_fields: [],
+          disqualifiers: [],
+          minimum_confidence: 0.65,
+        },
+      }
+      const nodeStart = Date.now()
+      try {
+        const res = await runLeadQualificationAgent(
+          withCalibratedThinking('lead-qualification', state.ctx, qualInput as unknown as Record<string, unknown>, 0),
+          qualInput
+        )
+        return {
+          input: { ...state.input, answers },
+          qualification: res.output,
+          qualificationStatus: res.evaluation.qualification_status,
+          qualificationScore: res.evaluation.score,
+          scoreBreakdown: res.evaluation.score_breakdown,
+          qualificationReasons: res.evaluation.reasons,
+          missingInformation: res.evaluation.missing_information,
+          dnaVersion: res.evaluation.dna_version,
+          dnaEvaluation: res.evaluation,
+          usedFallback: res.validationStatus === 'fallback',
+          handoverDecision: shouldHandoverToHuman({
+            qualificationStatus: res.evaluation.qualification_status,
+            qualificationValid: true,
+            requiresHuman: res.output.requires_human,
+          }),
+          totalInputTokens: res.inputTokens,
+          totalOutputTokens: res.outputTokens,
+          trace: [{
+            node: 'lead-qualification',
+            status: 'completed' as const,
+            detail: `Requalified from conversation fields (${res.output.qualification_status})`,
+            durationMs: Math.max(1, Date.now() - nodeStart),
+          }],
+        }
+      } catch {
+        return {
+          usedFallback: true,
+          handoverDecision: shouldHandoverToHuman({ qualificationValid: false, agentFailures: 1 }),
+          nextStep: 'human_handover' as const,
+          trace: [{
+            node: 'lead-qualification',
+            status: 'skipped' as const,
+            detail: 'Requalification from conversation fields failed; routed to human handover',
+            durationMs: Math.max(1, Date.now() - nodeStart),
+          }],
+        }
       }
     })
     .addNode('booking_assistant', async (state: PipelineState) => {
@@ -381,6 +470,7 @@ function buildLeadPipelineGraph() {
       const res = await runBookingAssistantAgent(calibratedCtx, bookingInput)
       return {
         booking: res.output,
+        usedFallback: res.validationStatus === 'fallback',
         nextStep: 'booking' as const,
         totalInputTokens: res.inputTokens,
         totalOutputTokens: res.outputTokens,
@@ -444,7 +534,12 @@ function buildLeadPipelineGraph() {
       const res = await runFollowUpStrategyAgent(calibratedCtx, followUpInput)
       return {
         followUp: res.output,
-        nextStep: state.qualification?.requires_human ? ('human_handover' as const) : ('follow_up' as const),
+        usedFallback: res.validationStatus === 'fallback',
+        nextStep: state.qualification?.requires_human
+          ? ('human_handover' as const)
+          : res.output.should_send
+            ? ('follow_up' as const)
+            : ('follow_up_blocked' as const),
         totalInputTokens: res.inputTokens,
         totalOutputTokens: res.outputTokens,
         trace: [{
@@ -461,7 +556,11 @@ function buildLeadPipelineGraph() {
           : shouldHandoverToHuman({
               qualificationStatus: state.qualificationStatus,
               qualificationValid: Boolean(state.qualification),
-              requiresHuman: Boolean(state.qualification?.requires_human || state.conversation?.requires_human),
+              requiresHuman: Boolean(
+                state.qualification?.requires_human ||
+                state.conversation?.requires_human ||
+                (state.qualificationStatus === 'disqualified' && (state.qualification?.score_breakdown?.budget_fit ?? -1) === 0)
+              ),
               bookingValidationStatus: state.bookingValidationStatus,
             })
       return {
@@ -485,9 +584,12 @@ function buildLeadPipelineGraph() {
       (state: PipelineState) => {
         const status = state.qualificationStatus
         if (!state.qualification || !status) return 'human_handover'
-        if (status === 'disqualified') return END
+        if (status === 'disqualified') {
+          const belowMinBudget = (state.qualification.score_breakdown?.budget_fit ?? -1) === 0
+          return belowMinBudget ? 'lead_scoring' : END
+        }
         if (status === 'needs_human_review') return 'human_handover'
-        if (status === 'needs_more_info') return 'conversation_assistant'
+        if (status === 'needs_more_info' || state.input.latestMessage) return 'conversation_assistant'
         return 'lead_scoring'
       },
       {
@@ -500,12 +602,19 @@ function buildLeadPipelineGraph() {
     .addConditionalEdges(
       'lead_scoring',
       (state: PipelineState) => {
-        if (state.input.latestMessage) return 'conversation_assistant'
+        if (state.qualificationStatus === 'disqualified' && (state.qualification?.score_breakdown?.budget_fit ?? -1) === 0) {
+          return 'human_handover'
+        }
+        if (state.conversation?.booking_intent && !state.bookingGateChecked) return 'booking_eligibility_gate'
+        if (state.input.latestMessage && !state.conversationVisited) return 'conversation_assistant'
+        if (state.conversationVisited) return 'follow_up_eligibility_gate'
         return 'booking_eligibility_gate'
       },
       {
         conversation_assistant: 'conversation_assistant',
         booking_eligibility_gate: 'booking_eligibility_gate',
+        follow_up_eligibility_gate: 'follow_up_eligibility_gate',
+        human_handover: 'human_handover',
       }
     )
     .addConditionalEdges(
@@ -547,13 +656,38 @@ function buildLeadPipelineGraph() {
       (state: PipelineState) => {
         if (state.conversation?.opt_out_detected) return END
         if (state.conversation?.requires_human) return 'human_handover'
+        if (
+          state.qualificationStatus === 'needs_more_info' &&
+          Object.keys(state.conversation?.extracted_fields ?? {}).length > 0
+        ) {
+          return 'requalify_from_conversation'
+        }
+        if (state.qualificationStatus === 'qualified' && !state.scoring) return 'lead_scoring'
         if (state.conversation?.booking_intent && !state.bookingGateChecked) {
           return 'booking_eligibility_gate'
         }
         return 'follow_up_eligibility_gate'
       },
       {
+        requalify_from_conversation: 'requalify_from_conversation',
+        lead_scoring: 'lead_scoring',
         booking_eligibility_gate: 'booking_eligibility_gate',
+        follow_up_eligibility_gate: 'follow_up_eligibility_gate',
+        human_handover: 'human_handover',
+        [END]: END,
+      }
+    )
+    .addConditionalEdges(
+      'requalify_from_conversation',
+      (state: PipelineState) => {
+        if (state.nextStep === 'human_handover') return 'human_handover'
+        if (state.qualificationStatus === 'disqualified') return END
+        if (state.qualificationStatus === 'needs_human_review') return 'human_handover'
+        if (state.qualificationStatus === 'qualified') return 'lead_scoring'
+        return 'follow_up_eligibility_gate'
+      },
+      {
+        lead_scoring: 'lead_scoring',
         follow_up_eligibility_gate: 'follow_up_eligibility_gate',
         human_handover: 'human_handover',
         [END]: END,
@@ -596,6 +730,7 @@ export interface OnboardingPipelineInput {
 
 export interface OnboardingPipelineResult {
   orchestrationEngine: 'langgraph'
+  validationStatus: 'validated' | 'fallback'
   analysis?: BusinessAnalysisOutput
   funnelStrategy?: FunnelStrategyOutput
   requiresClientApproval: boolean
@@ -621,6 +756,10 @@ const OnboardingPipelineAnnotation = Annotation.Root({
     reducer: (prev, next) => [...prev, ...next],
     default: () => [],
   }),
+  usedFallback: Annotation<boolean>({
+    reducer: (prev, next) => prev || next,
+    default: () => false,
+  }),
 })
 
 type OnboardingState = typeof OnboardingPipelineAnnotation.State
@@ -644,6 +783,7 @@ function buildOnboardingPipelineGraph() {
       const res = await runBusinessAnalysisAgent(withCalibratedThinking('business-analysis', state.ctx, analysisInput, 0), analysisInput)
       return {
         analysis: res.output,
+        usedFallback: res.validationStatus === 'fallback',
         totalInputTokens: res.inputTokens,
         totalOutputTokens: res.outputTokens,
         trace: [{ node: 'business-analysis', status: 'completed' as const, detail: `Extracted ${res.output.offerings.length} offerings` }],
@@ -661,6 +801,7 @@ function buildOnboardingPipelineGraph() {
       const res = await runFunnelStrategyAgent(calibratedCtx, funnelInput)
       return {
         funnelStrategy: res.output,
+        usedFallback: res.validationStatus === 'fallback',
         totalInputTokens: res.inputTokens,
         totalOutputTokens: res.outputTokens,
         trace: [{ node: 'funnel-strategy', status: 'completed' as const, detail: `Designed ${res.output.suggested_name}` }],
@@ -686,6 +827,8 @@ export interface RecoveryPipelineInput {
   optedOut?: boolean
   suppressed?: boolean
   channelConsent?: boolean
+  emailConsent?: boolean
+  whatsappConsent?: boolean
   hasConfirmedAppointment?: boolean
   attemptNumber?: number
   channel?: 'whatsapp' | 'email'
@@ -700,6 +843,7 @@ export interface RecoveryPipelineInput {
 
 export interface RecoveryPipelineResult {
   orchestrationEngine: 'langgraph'
+  validationStatus: 'validated' | 'fallback'
   noShowRecovery?: NoShowRecoveryOutput
   followUp?: FollowUpStrategyOutput
   followUpEligibility?: PolicyDecision<FollowUpPolicyReasonCode>
@@ -727,6 +871,10 @@ const RecoveryPipelineAnnotation = Annotation.Root({
     reducer: (prev, next) => [...prev, ...next],
     default: () => [],
   }),
+  usedFallback: Annotation<boolean>({
+    reducer: (prev, next) => prev || next,
+    default: () => false,
+  }),
 })
 
 type RecoveryState = typeof RecoveryPipelineAnnotation.State
@@ -734,9 +882,51 @@ type RecoveryState = typeof RecoveryPipelineAnnotation.State
 function buildRecoveryPipelineGraph() {
   return new StateGraph(RecoveryPipelineAnnotation)
     .addNode('policy_guard', (state: RecoveryState) => {
-      assertAgentPolicy('no-show-recovery', state.ctx, { optedOut: state.input.optedOut })
+      assertAgentPolicy('no-show-recovery', state.ctx)
       return {
         trace: [{ node: 'policy_guard', status: 'completed' as const, detail: 'Recovery policy verified' }],
+      }
+    })
+    .addNode('recovery_preflight_gate', (state: RecoveryState) => {
+      const channel = state.input.channel ?? 'whatsapp'
+      const channelConsent = channel === 'email'
+        ? state.input.emailConsent ?? (state.input.channel === 'email' ? state.input.channelConsent : undefined)
+        : state.input.whatsappConsent ?? (state.input.channel === undefined || state.input.channel === 'whatsapp' ? state.input.channelConsent : undefined)
+      const decision = canProceedToFollowUp({
+        channel,
+        optedOut: Boolean(state.input.optedOut),
+        suppressed: Boolean(state.input.suppressed),
+        hasConsent: channelConsent,
+        hasConfirmedAppointment: Boolean(state.input.hasConfirmedAppointment),
+        messagesSentLast24h: state.input.messagesSentLast24h,
+        maxMessagesPer24h: state.input.maxMessagesPer24h,
+        attemptsSoFar: Math.max(0, (state.input.attemptNumber ?? 1) - 1),
+        maxAttempts: 3,
+        currentHourUtc: state.input.currentHourUtc,
+        quietHoursStartUtc: state.input.quietHoursStartUtc,
+        quietHoursEndUtc: state.input.quietHoursEndUtc,
+        ignoreQuietHours: state.input.ignoreQuietHours,
+        workspaceAutomationEnabled: state.input.workspaceAutomationEnabled,
+      })
+      const blockedOutput: NoShowRecoveryOutput | undefined = decision.allowed
+        ? undefined
+        : {
+            eligible: false,
+            suppression_reason: decision.reasonCode.toLowerCase(),
+            recovery_status: 'suppressed',
+            recommended_channel: channel,
+            message_body: '',
+            offer_reschedule: false,
+            confidence: 1,
+          }
+      return {
+        followUpEligibility: decision,
+        ...(blockedOutput ? { noShowRecovery: blockedOutput } : {}),
+        trace: [{
+          node: 'recovery_preflight_gate',
+          status: 'completed' as const,
+          detail: `allowed=${decision.allowed} (${decision.reasonCode}) channel=${channel}`,
+        }],
       }
     })
     .addNode('no_show_recovery', async (state: RecoveryState) => {
@@ -752,6 +942,7 @@ function buildRecoveryPipelineGraph() {
       const res = await runNoShowRecoveryAgent(withCalibratedThinking('no-show-recovery', state.ctx, recoveryInput, 0), recoveryInput)
       return {
         noShowRecovery: res.output,
+        usedFallback: res.validationStatus === 'fallback',
         totalInputTokens: res.inputTokens,
         totalOutputTokens: res.outputTokens,
         trace: [{ node: 'no-show-recovery', status: 'completed' as const, detail: `status=${res.output.recovery_status}` }],
@@ -759,12 +950,15 @@ function buildRecoveryPipelineGraph() {
     })
     .addNode('recovery_eligibility_gate', (state: RecoveryState) => {
       const recommendedChannel = state.noShowRecovery?.recommended_channel ?? state.input.channel ?? 'whatsapp'
+      const channelConsent = recommendedChannel === 'email'
+        ? state.input.emailConsent ?? (state.input.channel === 'email' ? state.input.channelConsent : undefined)
+        : state.input.whatsappConsent ?? (state.input.channel === undefined || state.input.channel === 'whatsapp' ? state.input.channelConsent : undefined)
       const attemptNumber = state.input.attemptNumber ?? 1
       const decision = canProceedToFollowUp({
         channel: recommendedChannel,
         optedOut: Boolean(state.input.optedOut),
         suppressed: Boolean(state.input.suppressed),
-        hasConsent: state.input.channelConsent,
+        hasConsent: channelConsent,
         hasConfirmedAppointment: Boolean(state.input.hasConfirmedAppointment),
         messagesSentLast24h: state.input.messagesSentLast24h,
         maxMessagesPer24h: state.input.maxMessagesPer24h,
@@ -786,7 +980,12 @@ function buildRecoveryPipelineGraph() {
       }
     })
     .addEdge(START, 'policy_guard')
-    .addEdge('policy_guard', 'no_show_recovery')
+    .addEdge('policy_guard', 'recovery_preflight_gate')
+    .addConditionalEdges(
+      'recovery_preflight_gate',
+      (state: RecoveryState) => (state.followUpEligibility?.allowed ? 'no_show_recovery' : END),
+      { no_show_recovery: 'no_show_recovery', [END]: END }
+    )
     .addConditionalEdges(
       'no_show_recovery',
       (state: RecoveryState) => (state.noShowRecovery?.eligible ? 'recovery_eligibility_gate' : END),
@@ -833,6 +1032,7 @@ export async function runLeadPipelineGraph(
 
   return {
     orchestrationEngine: 'langgraph',
+    validationStatus: finalState.usedFallback ? 'fallback' : 'validated',
     leadId: input.leadId,
     conversationId: input.conversationId,
     qualification: finalState.qualification,
@@ -874,6 +1074,7 @@ export async function runOnboardingPipelineGraph(
 
   return {
     orchestrationEngine: 'langgraph',
+    validationStatus: finalState.usedFallback ? 'fallback' : 'validated',
     analysis: finalState.analysis,
     funnelStrategy: finalState.funnelStrategy,
     requiresClientApproval: true,
@@ -900,7 +1101,17 @@ export async function runRecoveryPipelineGraph(
 
   return {
     orchestrationEngine: 'langgraph',
-    noShowRecovery: finalState.noShowRecovery,
+    validationStatus: finalState.usedFallback ? 'fallback' : 'validated',
+    noShowRecovery: finalState.noShowRecovery && finalState.noShowRecovery.eligible && finalState.followUpEligibility && !finalState.followUpEligibility.allowed
+      ? {
+          ...finalState.noShowRecovery,
+          eligible: false,
+          suppression_reason: finalState.followUpEligibility.reasonCode.toLowerCase(),
+          recovery_status: 'suppressed',
+          message_body: '',
+          offer_reschedule: false,
+        }
+      : finalState.noShowRecovery,
     followUp: finalState.followUp,
     followUpEligibility: finalState.followUpEligibility,
     eligibleForOutreach: Boolean(finalState.noShowRecovery?.eligible && finalState.followUpEligibility?.allowed),
