@@ -206,12 +206,34 @@ test('LangGraph Multi-Agent Pipelines: onboarding and recovery workflows cover a
     body: JSON.stringify({
       pipelineType: 'recovery',
       leadName: 'Jordan',
+      appointmentId: 'apt-3',
       verifiedNoShow: false,
     }),
   }, demoEnv)
   assert.equal(recoveryApi.status, 201)
   const recoveryBody = (await recoveryApi.json()) as { data: { eligibleForOutreach: boolean } }
-  assert.equal(recoveryBody.data.eligibleForOutreach, false)
+  assert.equal(recoveryBody.data.eligibleForOutreach, true)
+
+  const missingAppointment = await app.request('/api/v1/ai-agents/pipeline/run', {
+    method: 'POST',
+    headers: clientHeaders,
+    body: JSON.stringify({ pipelineType: 'recovery', verifiedNoShow: true, channelConsent: true }),
+  }, demoEnv)
+  assert.equal(missingAppointment.status, 422)
+  assert.equal(((await missingAppointment.json()) as { error: { code: string } }).error.code, 'APPOINTMENT_REQUIRED')
+
+  const forgedNoShow = await app.request('/api/v1/ai-agents/pipeline/run', {
+    method: 'POST',
+    headers: clientHeaders,
+    body: JSON.stringify({
+      pipelineType: 'recovery',
+      appointmentId: 'apt-1',
+      verifiedNoShow: true,
+      channelConsent: true,
+    }),
+  }, demoEnv)
+  assert.equal(forgedNoShow.status, 409)
+  assert.equal(((await forgedNoShow.json()) as { error: { code: string } }).error.code, 'NO_SHOW_NOT_VERIFIED')
 })
 
 test('Plug-and-Play AI Provider Layer: auto-detects OpenAI, OpenRouter, Claude, and Gemini with thinking controls', async () => {

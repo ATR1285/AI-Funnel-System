@@ -409,6 +409,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           workspaceId?: string
           workspace_id?: string
           idempotencyKey?: string
+          appointmentId?: string
         }
       trackedPipelineType = body.pipelineType === 'onboarding' || body.pipelineType === 'recovery' ? body.pipelineType : 'lead'
       trackedModel = body.model || 'gpt-4o-mini'
@@ -456,46 +457,89 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
 
       if (body.pipelineType === 'recovery') {
         const recoveryChannel = body.channel === 'email' ? 'email' : 'whatsapp'
-        let recoveryPrefs: Record<string, unknown> = {}
-        let recoveryOptedOut = Boolean(body.optedOut)
-        let recoverySuppressed = Boolean(body.suppressed)
-        if (body.leadId) {
-          let recoveryLead: Record<string, any> | undefined
-          if (!configured(env)) {
-            recoveryLead = deps.memoryLeads.find(
-              (lead) => lead.id === body.leadId && lead.workspace_id === actor.workspaceId
-            )
-          } else {
-            const rows = await supabaseRequest<Array<Record<string, any>>>(
-              env,
-              actor.accessToken,
-              `/rest/v1/leads?select=id,opt_out,communication_preferences&id=eq.${encodeURIComponent(body.leadId)}&workspace_id=eq.${actor.workspaceId}&limit=1`
-            )
-            recoveryLead = rows[0]
-          }
-          if (!recoveryLead) {
-            return c.json({ error: { code: 'LEAD_NOT_FOUND', message: 'Lead not found in this workspace.' } }, 404)
-          }
-          recoveryPrefs = (recoveryLead.communication_preferences ?? {}) as Record<string, unknown>
-          recoveryOptedOut = recoveryOptedOut || recoveryLead.opt_out === true || recoveryPrefs.opted_out === true
+        if (!body.appointmentId) {
+          return c.json({ error: { code: 'APPOINTMENT_REQUIRED', message: 'Recovery requires a workspace appointment record.' } }, 422)
         }
-        const recoveryConsent = recoveryChannel === 'email'
-          ? (typeof recoveryPrefs.email_consent === 'boolean'
-              ? recoveryPrefs.email_consent
-              : configured(env) ? undefined : body.channelConsent)
-          : (typeof recoveryPrefs.whatsapp_consent === 'boolean'
-              ? recoveryPrefs.whatsapp_consent
-              : configured(env) ? undefined : body.channelConsent)
+        let recoveryAppointment: Record<string, any> | undefined
+        if (!configured(env)) {
+          recoveryAppointment = deps.memoryAppointments.find(
+            (appointment) => appointment.id === body.appointmentId && appointment.workspace_id === actor.workspaceId
+          )
+        } else {
+          const rows = await supabaseRequest<Array<Record<string, any>>>(
+            env, actor.accessToken,
+            `/rest/v1/appointments?select=id,lead_id,title,status,no_show_at,scheduled_at&id=eq.${encodeURIComponent(body.appointmentId)}&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&limit=1`
+          )
+          recoveryAppointment = rows[0]
+        }
+        if (!recoveryAppointment) {
+          return c.json({ error: { code: 'APPOINTMENT_NOT_FOUND', message: 'Appointment not found in this workspace.' } }, 404)
+        }
+        if (String(recoveryAppointment.status ?? '').toUpperCase() !== 'NO_SHOW') {
+          return c.json({ error: { code: 'NO_SHOW_NOT_VERIFIED', message: 'Recovery is only available for an appointment recorded as no-show.' } }, 409)
+        }
+        if (body.leadId && body.leadId !== recoveryAppointment.lead_id) {
+          return c.json({ error: { code: 'APPOINTMENT_LEAD_MISMATCH', message: 'Appointment does not belong to the requested lead.' } }, 403)
+        }
+        const recoveryLeadId = String(recoveryAppointment.lead_id ?? '')
+        let recoveryLead: Record<string, any> | undefined
+        if (!configured(env)) {
+          recoveryLead = deps.memoryLeads.find(
+            (lead) => lead.id === recoveryLeadId && lead.workspace_id === actor.workspaceId
+          )
+        } else {
+          const rows = await supabaseRequest<Array<Record<string, any>>>(
+            env, actor.accessToken,
+            `/rest/v1/leads?select=id,name,email_normalized,phone_normalized,whatsapp_number,opt_out,communication_preferences&id=eq.${encodeURIComponent(recoveryLeadId)}&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&limit=1`
+          )
+          recoveryLead = rows[0]
+        }
+        if (!recoveryLead) {
+          return c.json({ error: { code: 'LEAD_NOT_FOUND', message: 'Appointment lead not found in this workspace.' } }, 404)
+        }
+        const recoveryPrefs = (recoveryLead.communication_preferences ?? {}) as Record<string, unknown>
+        const recoveryOptedOut = recoveryLead.opt_out === true || recoveryPrefs.opted_out === true
+        const contactIdentifier = recoveryChannel === 'email'
+          ? String(recoveryLead.email_normalized ?? '').toLowerCase()
+          : String(recoveryLead.whatsapp_number ?? recoveryLead.phone_normalized ?? '').toLowerCase()
+        const recoveryConsent = Boolean(contactIdentifier) && (recoveryChannel === 'email'
+          ? recoveryPrefs.email_consent === true
+          : recoveryPrefs.whatsapp_consent === true)
+        let recoverySuppressed = false
+        if (contactIdentifier) {
+          if (!configured(env)) {
+            recoverySuppressed = memorySuppressions.some((row) =>
+              row.workspace_id === actor.workspaceId &&
+              (row.channel === recoveryChannel || row.channel === 'all') &&
+              row.contact_identifier.toLowerCase() === contactIdentifier
+            ) || (recoveryChannel === 'email' && memoryEmailSuppressions.some(
+              (row) => row.email_normalized.toLowerCase() === contactIdentifier
+            ))
+          } else {
+            const rows = await supabaseRequest<Array<{ contact_identifier: string }>>(
+              env, actor.accessToken,
+              `/rest/v1/suppression_list?select=contact_identifier&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&channel=in.(${recoveryChannel},all)&contact_identifier=eq.${encodeURIComponent(contactIdentifier)}&limit=1`
+            )
+            recoverySuppressed = rows.length > 0
+            if (recoveryChannel === 'email') {
+              const emailRows = await supabaseRequest<Array<{ email_normalized: string }>>(
+                env, actor.accessToken,
+                `/rest/v1/email_suppressions?select=email_normalized&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&email_normalized=eq.${encodeURIComponent(contactIdentifier)}&limit=1`
+              )
+              recoverySuppressed ||= emailRows.length > 0
+            }
+          }
+        }
         const result = await runRecoveryPipelineGraph(ctx, {
-          leadId: body.leadId,
-          leadName: body.leadName || 'Prospect',
-          appointmentTitle: body.appointmentTitle,
-          missedAt: body.missedAt || new Date().toISOString(),
-          verifiedNoShow: Boolean(body.verifiedNoShow),
+          leadId: recoveryLeadId,
+          leadName: String(recoveryLead.name ?? body.leadName ?? 'Prospect'),
+          appointmentTitle: String(recoveryAppointment.title ?? body.appointmentTitle ?? 'Appointment'),
+          missedAt: String(recoveryAppointment.no_show_at ?? recoveryAppointment.scheduled_at ?? new Date().toISOString()),
+          verifiedNoShow: true,
           optedOut: recoveryOptedOut,
           suppressed: recoverySuppressed,
           channelConsent: recoveryConsent,
-          hasConfirmedAppointment: body.hasConfirmedAppointment,
+          hasConfirmedAppointment: false,
           attemptNumber: body.attemptNumber,
           channel: recoveryChannel,
           messagesSentLast24h: body.messagesSentLast24h,

@@ -270,6 +270,7 @@ test('Pipeline Execution Persistence — persists lead, onboarding, recovery, an
       headers: clientHeaders,
       body: JSON.stringify({
         pipelineType: 'recovery',
+        appointmentId: 'apt-3',
         leadName: 'NoShow Test',
         verifiedNoShow: true,
       }),

@@ -521,6 +521,20 @@ export function BusinessDnaPanel({
                     }}
                   />
                 </label>
+                <label style={{ gridColumn: '1 / -1' }}>
+                  <span className="dna-label-row">
+                    <span>Conversion Objective</span>
+                    <OriginBadge origin={provenance['business_profile.conversion_objective']} />
+                  </span>
+                  <input
+                    value={draft.business_profile.conversion_objective ?? ''}
+                    placeholder="e.g. Convert property enquiries into qualified prospects and booked site visits"
+                    onChange={e => {
+                      markHuman('business_profile.conversion_objective')
+                      setDraft({ ...draft, business_profile: { ...draft.business_profile, conversion_objective: e.target.value } })
+                    }}
+                  />
+                </label>
               </div>
             </div>
           )}

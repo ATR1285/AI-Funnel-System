@@ -121,7 +121,7 @@ export function ClientWorkflowJourney({
       api<{
         status?: string
         dna?: {
-          business_profile?: { business_name?: string; industry?: string }
+          business_profile?: { business_name?: string; industry?: string; conversion_objective?: string }
           business_rules_and_restrictions?: { qualification_rules?: string[] }
         }
       }>('/business-dna'),
@@ -203,26 +203,20 @@ export function ClientWorkflowJourney({
   )
 
   const nodes: Record<WorkflowNodeId, WorkflowNode> = useMemo(() => {
-    const capturedCount = selectedCampaign
-      ? Math.max(selectedCampaign.enrolled_count ?? 0, scopedLeads.length)
-      : scopedLeads.length
+    const capturedCount = scopedLeads.length
     const contactedCount = scopedLeads.filter(l => l.stage && l.stage !== 'NEW').length
     const qualifiedCount = scopedLeads.filter(
       l =>
-        l.status === 'qualified' ||
-        l.stage === 'QUALIFIED' ||
-        l.stage === 'APPOINTMENT_BOOKED' ||
-        l.stage === 'VISITED' ||
-        l.stage === 'WON' ||
-        Number(l.recovery_score ?? 0) >= 70
+        l.status?.toLowerCase() === 'qualified' ||
+        l.stage?.toUpperCase() === 'QUALIFIED'
     ).length
     const bookingCount = scopedAppointments.length
     const pendingFollowups = scopedTasks.filter(t => t.status !== 'completed').length
     const recoveryCount = scopedAppointments.filter(
-      a => a.status === 'missed' || a.status === 'no_show' || a.status === 'rescheduled'
+      a => ['MISSED', 'NO_SHOW', 'RESCHEDULED'].includes(a.status.toUpperCase())
     ).length
     const handoffCount = scopedLeads.filter(
-      l => l.human_handover_state === 'waiting_human' || l.crm_sync_status === 'synced' || l.stage === 'WON'
+      l => l.human_handover_state?.toLowerCase() === 'waiting_human'
     ).length
 
     const hasActiveIntake = publishedFunnels.length > 0 || campaigns.some(c => c.status === 'active') || capturedCount > 0
@@ -266,7 +260,7 @@ export function ClientWorkflowJourney({
         targetTab: 'conversations',
         actionLabel: 'Open Conversations',
         details: dnaApproved
-          ? 'Approved Business DNA is live and powering AI replies across connected messaging channels.'
+          ? 'Approved Business DNA is available to AI replies. Actual delivery depends on channel setup and permission.'
           : 'Approve your Business DNA profile so AI responses use your verified services, pricing, and policies.',
         bullets: [
           `Business DNA Status: ${dnaQuery.data?.status ?? 'draft'}`,
@@ -287,10 +281,10 @@ export function ClientWorkflowJourney({
         accent: '#3b82f6',
         targetTab: 'leads',
         actionLabel: 'Inspect Leads & Scores',
-        details: `Evaluates each enquiry against ${qualRules.length} Business DNA qualification rule(s) with evidence-backed AI scoring.`,
+        details: `The existing qualification flow uses ${qualRules.length} Business DNA rule(s). The count reflects leads explicitly recorded as qualified.`,
         bullets: [
           `Qualification Rules Configured: ${qualRules.length}`,
-          `Qualified Leads (Score >= 70): ${qualifiedCount}`,
+          `Recorded as Qualified: ${qualifiedCount}`,
           `Total Screened: ${scopedLeads.length}`,
         ],
       },
@@ -307,11 +301,11 @@ export function ClientWorkflowJourney({
         accent: '#10b981',
         targetTab: 'appointments',
         actionLabel: 'Open Bookings',
-        details: 'Qualified prospects move to confirmed calendar bookings (Mode A) or manual confirmation requests (Mode B).',
+        details: 'Booking requests and their recorded status. A request is not counted as confirmed unless its appointment status says confirmed.',
         bullets: [
-          `Confirmed Bookings: ${scopedAppointments.filter(a => a.status === 'confirmed' || a.status === 'scheduled').length}`,
-          `Pending Manual Confirmation: ${scopedAppointments.filter(a => a.status === 'pending').length}`,
-          `Visited / Attended: ${scopedAppointments.filter(a => a.status === 'visited' || a.status === 'attended').length}`,
+          `Confirmed Bookings: ${scopedAppointments.filter(a => ['CONFIRMED', 'SCHEDULED'].includes(a.status.toUpperCase())).length}`,
+          `Pending Confirmation: ${scopedAppointments.filter(a => a.status.toUpperCase() === 'PENDING').length}`,
+          `Visited / Attended: ${scopedAppointments.filter(a => ['VISITED', 'ATTENDED', 'COMPLETED'].includes(a.status.toUpperCase())).length}`,
         ],
       },
       followup: {
@@ -347,10 +341,10 @@ export function ClientWorkflowJourney({
         accent: '#6366f1',
         targetTab: 'recovery',
         actionLabel: 'Open Recovery',
-        details: 'Automatically detects missed appointments and launches empathetic rescheduling outreach.',
+        details: 'Review appointments recorded as missed or no-show and use the existing consent-checked recovery flow.',
         bullets: [
-          `Missed / No-Show: ${scopedAppointments.filter(a => a.status === 'missed' || a.status === 'no_show').length}`,
-          `Rescheduled: ${scopedAppointments.filter(a => a.status === 'rescheduled').length}`,
+          `Missed / No-Show: ${scopedAppointments.filter(a => ['MISSED', 'NO_SHOW'].includes(a.status.toUpperCase())).length}`,
+          `Rescheduled: ${scopedAppointments.filter(a => a.status.toUpperCase() === 'RESCHEDULED').length}`,
           `Engine: No-Show Recovery Agent`,
         ],
       },
@@ -367,11 +361,11 @@ export function ClientWorkflowJourney({
         accent: '#0f766e',
         targetTab: 'leads',
         actionLabel: 'View Sales Queue',
-        details: 'Pauses AI when human takeover is triggered, alerts your sales team, and syncs canonical lead data.',
+        details: 'Shows leads explicitly waiting for a human. CRM sync and won status are tracked separately, not counted as handoffs.',
         bullets: [
-          `Waiting Human Takeover: ${scopedLeads.filter(l => l.human_handover_state === 'waiting_human').length}`,
-          `CRM Synced Leads: ${scopedLeads.filter(l => l.crm_sync_status === 'synced').length}`,
-          `Won Deals: ${scopedLeads.filter(l => l.stage === 'WON').length}`,
+          `Waiting Human Takeover: ${scopedLeads.filter(l => l.human_handover_state?.toLowerCase() === 'waiting_human').length}`,
+          `CRM Synced Leads: ${scopedLeads.filter(l => l.crm_sync_status === 'synced').length} (separate from handoff)`,
+          `Won Deals: ${scopedLeads.filter(l => l.stage === 'WON').length} (separate outcome)`,
         ],
       },
     }
@@ -413,6 +407,39 @@ export function ClientWorkflowJourney({
 
   return (
     <div className="wf-live-shell">
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px', marginBottom: '12px' }}>
+        <div style={{ padding: '12px 14px', borderRadius: '10px', border: '1px solid #e2e8f0', background: '#f8fafc' }}>
+          <small style={{ color: '#64748b', display: 'block', marginBottom: '4px' }}>Conversion Objective</small>
+          <strong style={{ fontSize: '13px', color: '#0f172a' }}>
+            {dnaQuery.data?.dna?.business_profile?.conversion_objective?.trim() || 'Not set yet — define it in Business DNA'}
+          </strong>
+        </div>
+        <div style={{ padding: '12px 14px', borderRadius: '10px', border: '1px solid #fde68a', background: '#fffbeb' }}>
+          <small style={{ color: '#92400e', display: 'block', marginBottom: '4px' }}>1. Needs Action</small>
+          <strong style={{ fontSize: '16px', color: '#78350f' }}>
+            {scopedLeads.filter(l => l.human_handover_state?.toLowerCase() === 'waiting_human').length +
+              scopedAppointments.filter(a => a.status.toUpperCase() === 'PENDING').length +
+              scopedTasks.filter(t => t.status !== 'completed').length}
+          </strong>
+          <small style={{ color: '#92400e', display: 'block' }}>Handovers · pending bookings · open tasks</small>
+        </div>
+        <div style={{ padding: '12px 14px', borderRadius: '10px', border: '1px solid #bfdbfe', background: '#eff6ff' }}>
+          <small style={{ color: '#1e40af', display: 'block', marginBottom: '4px' }}>2. In Progress</small>
+          <strong style={{ fontSize: '16px', color: '#1e3a8a' }}>
+            {(liveJourneyQuery.data?.summary.active_workflows ?? 0) +
+              scopedLeads.filter(l => l.stage && !['WON', 'LOST', 'ARCHIVED', 'DISQUALIFIED'].includes(l.stage.toUpperCase())).length}
+          </strong>
+          <small style={{ color: '#1e40af', display: 'block' }}>Active workflows &amp; open enquiries</small>
+        </div>
+        <div style={{ padding: '12px 14px', borderRadius: '10px', border: '1px solid #bbf7d0', background: '#f0fdf4' }}>
+          <small style={{ color: '#166534', display: 'block', marginBottom: '4px' }}>3. Outcomes Recorded</small>
+          <strong style={{ fontSize: '16px', color: '#14532d' }}>
+            {scopedLeads.filter(l => l.status?.toLowerCase() === 'qualified' || l.stage?.toUpperCase() === 'QUALIFIED').length} qualified ·{' '}
+            {scopedAppointments.filter(a => ['CONFIRMED', 'SCHEDULED', 'VISITED', 'ATTENDED', 'COMPLETED'].includes(a.status.toUpperCase())).length} confirmed
+          </strong>
+          <small style={{ color: '#166534', display: 'block' }}>Verified database records only</small>
+        </div>
+      </div>
       {/* Top Toolbar */}
       <div className="wf-toolbar">
         <div className="wf-toolbar-left">

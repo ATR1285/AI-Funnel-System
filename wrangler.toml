@@ -1,6 +1,7 @@
 name = "buildicy-api"
 main = "worker/src/cloudflare.ts"
 compatibility_date = "2026-11-20"
+compatibility_flags = ["nodejs_compat"]
 
 [vars]
 APP_ORIGIN = "http://localhost:5173"

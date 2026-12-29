@@ -262,6 +262,7 @@ export const businessDnaSchema = z.object({
     business_hours: z.string().trim().max(200).default('Mon–Sat, 9:00 AM – 7:00 PM'),
     timezone: z.string().trim().max(80).default('America/New_York'),
     brand_tone: z.string().trim().max(200).default('Executive, discreet, consultative'),
+    conversion_objective: z.string().trim().max(300).optional(),
   }),
   services_and_products: z.object({
     offerings: z.array(z.string().trim().min(1)).min(1),
@@ -315,6 +316,14 @@ export const campaignCreateSchema = z.object({
   ai_instructions: z.string().trim().max(4000).default(''),
   audience_filter: z.record(z.string(), z.unknown()).default({}),
   client_approved: z.boolean().default(false),
+}).superRefine((campaign, ctx) => {
+  if (campaign.direction === 'outbound' && campaign.channel !== 'email' && campaign.channel !== 'whatsapp') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['channel'],
+      message: 'Outbound campaigns currently support email and WhatsApp only.',
+    })
+  }
 })
 export type CampaignCreateInput = z.infer<typeof campaignCreateSchema>
 
