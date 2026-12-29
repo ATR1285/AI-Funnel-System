@@ -195,7 +195,10 @@ test('Business DNA: website scrape-and-fill validates URL, invokes Scrapfly/AI a
   }, scrapflyEnv)
   assert.equal(jsUrlRes.status, 422)
 
+  const dnsPromises = await import('node:dns/promises')
+  const originalLookup = dnsPromises.default.lookup
   const originalFetch = globalThis.fetch
+  dnsPromises.default.lookup = (async () => [{ address: '93.184.216.34', family: 4 }]) as unknown as typeof originalLookup
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const target = String(input)
     if (target.startsWith('https://api.scrapfly.io/scrape')) {
@@ -258,6 +261,7 @@ test('Business DNA: website scrape-and-fill validates URL, invokes Scrapfly/AI a
     assert.equal(payload.data.agent_execution.orchestrationEngine, 'langgraph')
   } finally {
     globalThis.fetch = originalFetch
+    dnsPromises.default.lookup = originalLookup
   }
 
   const indiaGeo = inferTimezoneFromLocation('Coimbatore, Tamil Nadu, India')

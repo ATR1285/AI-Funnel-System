@@ -851,10 +851,20 @@ async function runSingleStep(
   env: PrivilegedEnv,
   exec: WorkflowExecutionRecord,
   step: WorkflowStepExecutionRecord,
-  options?: { memoryNotifications?: WorkspaceNotificationRecord[] }
+  options?: { memoryNotifications?: WorkspaceNotificationRecord[]; signal?: AbortSignal }
 ): Promise<Record<string, unknown>> {
   const payload = (exec.metadata?.payload as Record<string, unknown> | undefined) ?? {}
   const memNotifs = options?.memoryNotifications ?? memoryNotificationsFallback
+  const throwIfAborted = () => {
+    if (options?.signal?.aborted) {
+      throw Object.assign(new Error(`Step ${step.step_key} aborted after timeout`), {
+        timedOut: true,
+        transient: true,
+        code: 'STEP_ABORTED',
+      })
+    }
+  }
+  throwIfAborted()
 
   switch (step.step_type) {
     case 'validate_context': {
@@ -884,6 +894,7 @@ async function runSingleStep(
     }
 
     case 'route_qualification_outcome': {
+      throwIfAborted()
       const qualStatus = String(payload.qualification_status ?? 'needs_more_info')
       const bookingEligible = qualStatus === 'qualified'
       let routeTarget = 'info_collection_workflow'
@@ -917,6 +928,7 @@ async function runSingleStep(
     }
 
     case 'sync_appointment_reminders': {
+      throwIfAborted()
       const mode = String((step.input_ref?.mode as string | undefined) ?? exec.event_type ?? '')
       if ((mode.includes('cancelled') || mode.includes('rescheduled')) && exec.entity_id) {
         const cancelledCount = await cancelEntityScheduledActions(
@@ -932,6 +944,7 @@ async function runSingleStep(
     }
 
     case 'cancel_conflicting_workflows': {
+      throwIfAborted()
       const leadId = exec.lead_id ?? (typeof payload.lead_id === 'string' ? payload.lead_id : null)
       if (!configured(env)) {
         let paused = 0
@@ -998,7 +1011,11 @@ export async function executeWorkflowExecution(
   env: PrivilegedEnv,
   exec: WorkflowExecutionRecord,
   definitionSteps?: WorkflowStepDefinition[],
-  options?: { memoryNotifications?: WorkspaceNotificationRecord[]; simulateStepFailureKey?: string }
+  options?: {
+    memoryNotifications?: WorkspaceNotificationRecord[]
+    simulateStepFailureKey?: string
+    simulateStepTimeoutKey?: string
+  }
 ): Promise<WorkflowExecutionRecord> {
   if (exec.state === 'completed' || exec.state === 'succeeded' || exec.state === 'cancelled') {
     return exec
@@ -1071,19 +1088,34 @@ export async function executeWorkflowExecution(
       if (options?.simulateStepFailureKey && options.simulateStepFailureKey === step.step_key) {
         throw Object.assign(new Error(`Simulated transient failure at ${step.step_key}`), { transient: true })
       }
+      if (options?.simulateStepTimeoutKey && options.simulateStepTimeoutKey === step.step_key) {
+        throw Object.assign(new Error(`Step ${step.step_key} timed out (simulated)`), { timedOut: true, transient: true })
+      }
       const timeoutMs =
         Number((step.retry_config as { timeout_ms?: number })?.timeout_ms ?? 15000) ||
         definitionSteps?.[step.step_index]?.timeout_ms ||
         15000
-      const output = await Promise.race([
-        runSingleStep(env, exec, step, options),
-        new Promise<never>((_, reject) =>
-          setTimeout(
-            () => reject(Object.assign(new Error(`Step ${step.step_key} timed out after ${timeoutMs}ms`), { timedOut: true, transient: true })),
-            timeoutMs
-          )
-        ),
-      ])
+      const abortController = new AbortController()
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined
+      let output: Record<string, unknown>
+      try {
+        output = await Promise.race([
+          runSingleStep(env, exec, step, { ...options, signal: abortController.signal }),
+          new Promise<never>((_, reject) => {
+            timeoutHandle = setTimeout(() => {
+              abortController.abort()
+              reject(
+                Object.assign(new Error(`Step ${step.step_key} timed out after ${timeoutMs}ms`), {
+                  timedOut: true,
+                  transient: true,
+                })
+              )
+            }, timeoutMs)
+          }),
+        ])
+      } finally {
+        if (timeoutHandle !== undefined) clearTimeout(timeoutHandle)
+      }
 
       const doneIso = new Date().toISOString()
       step.status = 'completed'

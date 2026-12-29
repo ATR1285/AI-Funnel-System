@@ -587,6 +587,16 @@ async function executeDirectMessage(env: DispatchEnv, action: Action, channel: '
     return
   }
 
+  // Authoritative suppression check for all direct dispatches (campaign and non-campaign).
+  const suppressions = await campaignSuppressions(env, action.workspace_id, channel)
+  const contactId = channel === 'email'
+    ? String(lead.email_normalized ?? '').trim().toLowerCase()
+    : String(campaignPhone(lead) ?? '').trim().toLowerCase()
+  if (contactId && suppressions.has(contactId)) {
+    await settle(env, action, 'cancelled', 'suppressed')
+    return
+  }
+
   const campaignId = action.payload.campaign_id
   if (typeof campaignId === 'string') {
     const scope = encodeURIComponent(action.workspace_id)
@@ -612,7 +622,7 @@ async function executeDirectMessage(env: DispatchEnv, action: Action, channel: '
       return settle(env, action, 'cancelled', 'workspace_not_live')
     }
     if (lead.archived_at) return settle(env, action, 'cancelled', 'lead_archived')
-    const reason = campaignBlockReason(lead, channel, await campaignSuppressions(env, action.workspace_id, channel))
+    const reason = campaignBlockReason(lead, channel, suppressions)
     if (reason) return settle(env, action, 'cancelled', reason.toLowerCase())
   }
 

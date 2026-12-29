@@ -347,6 +347,75 @@ test('Campaign jobs recheck approval, consent, suppression and workspace status 
   assert.deepEqual(sends, ['15555550100'])
 })
 
+test('Direct follow-up dispatch (without campaign_id) cancels suppressed email and whatsapp contacts even when consent is true', async (t) => {
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+
+  const checkChannel = async (channel: 'email' | 'whatsapp') => {
+    const patches: Array<Record<string, unknown>> = []
+    let providerCalls = 0
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.hostname === 'api.resend.com' || url.hostname === 'graph.facebook.com') {
+        providerCalls += 1
+        return Response.json({ id: 'should-not-send' })
+      }
+      switch (url.pathname) {
+        case '/rest/v1/rpc/claim_due_actions':
+          return Response.json([{
+            id: `direct-sup-${channel}`,
+            workspace_id: PRESTIGE_WS,
+            execution_id: 'exec-direct-1',
+            action_type: channel === 'email' ? 'email_dispatch' : 'whatsapp_dispatch',
+            attempts: 1,
+            max_attempts: 3,
+            idempotency_key: `idem-direct-sup-${channel}`,
+            payload: { lead_id: 'lead-sup', body: 'Direct follow-up', subject: 'Hello', source: 'lead_pipeline' },
+          }])
+        case '/rest/v1/leads':
+          return Response.json([{
+            id: 'lead-sup',
+            name: 'Suppressed Lead',
+            email_normalized: 'suppressed@example.com',
+            phone_normalized: '15555550199',
+            opt_out: false,
+            communication_preferences: { email_consent: true, whatsapp_consent: true },
+          }])
+        case '/rest/v1/suppression_list':
+          return Response.json([{
+            channel,
+            contact_identifier: channel === 'email' ? 'suppressed@example.com' : '+1 (555) 555-0199',
+          }])
+        case '/rest/v1/scheduled_actions':
+          patches.push(JSON.parse(String(init?.body)))
+          return Response.json([])
+        case '/rest/v1/workflow_executions':
+          return Response.json([])
+      }
+      return Response.json([])
+    })
+
+    await dispatchDueActions({
+      DEMO_MODE: 'false',
+      ENABLE_BACKGROUND_DISPATCH: 'true',
+      SUPABASE_URL: 'https://example.supabase.co',
+      SUPABASE_ANON_KEY: 'anon',
+      SUPABASE_SERVICE_ROLE_KEY: 'service',
+      RESEND_API_KEY: 'test',
+      RESEND_FROM_EMAIL: 'noreply@example.com',
+      META_WHATSAPP_TOKEN: 'test',
+      META_WHATSAPP_PHONE_ID: 'test',
+    })
+
+    assert.equal(providerCalls, 0, `Suppressed ${channel} direct follow-up must not call provider`)
+    assert.equal(patches[0]?.state, 'cancelled')
+    assert.equal(patches[0]?.last_error, 'suppressed')
+  }
+
+  await checkChannel('email')
+  await checkChannel('whatsapp')
+})
+
 test('Dispatcher: atomic claim, retryable vs permanent failures, max attempts, missing creds & Cloudflare scheduled()', async () => {
   const patchedPayloads: Array<{ url: string; body: Record<string, unknown> }> = []
   let claimCallCount = 0

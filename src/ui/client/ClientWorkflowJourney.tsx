@@ -211,7 +211,7 @@ export function ClientWorkflowJourney({
         l.stage?.toUpperCase() === 'QUALIFIED'
     ).length
     const bookingCount = scopedAppointments.length
-    const pendingFollowups = scopedTasks.filter(t => t.status !== 'completed').length
+    const pendingFollowups = scopedTasks.filter(t => t.status !== 'completed' && t.status !== 'cancelled').length
     const recoveryCount = scopedAppointments.filter(
       a => ['MISSED', 'NO_SHOW', 'RESCHEDULED'].includes(a.status.toUpperCase())
     ).length
@@ -419,25 +419,27 @@ export function ClientWorkflowJourney({
           <strong style={{ fontSize: '16px', color: '#78350f' }}>
             {scopedLeads.filter(l => l.human_handover_state?.toLowerCase() === 'waiting_human').length +
               scopedAppointments.filter(a => a.status.toUpperCase() === 'PENDING').length +
-              scopedTasks.filter(t => t.status !== 'completed').length}
+              scopedTasks.filter(t => !['completed', 'cancelled'].includes((t.status ?? '').toLowerCase())).length}
           </strong>
           <small style={{ color: '#92400e', display: 'block' }}>Handovers · pending bookings · open tasks</small>
         </div>
         <div style={{ padding: '12px 14px', borderRadius: '10px', border: '1px solid #bfdbfe', background: '#eff6ff' }}>
           <small style={{ color: '#1e40af', display: 'block', marginBottom: '4px' }}>2. In Progress</small>
           <strong style={{ fontSize: '16px', color: '#1e3a8a' }}>
-            {(liveJourneyQuery.data?.summary.active_workflows ?? 0) +
-              scopedLeads.filter(l => l.stage && !['WON', 'LOST', 'ARCHIVED', 'DISQUALIFIED'].includes(l.stage.toUpperCase())).length}
+            {scopedLeads.filter(l => l.stage && !['WON', 'LOST', 'ARCHIVED', 'DISQUALIFIED'].includes(l.stage.toUpperCase())).length} open
           </strong>
-          <small style={{ color: '#1e40af', display: 'block' }}>Active workflows &amp; open enquiries</small>
+          <small style={{ color: '#1e40af', display: 'block' }}>
+            {liveJourneyQuery.data?.summary.active_workflows ?? 0} active workflow(s)
+          </small>
         </div>
         <div style={{ padding: '12px 14px', borderRadius: '10px', border: '1px solid #bbf7d0', background: '#f0fdf4' }}>
           <small style={{ color: '#166534', display: 'block', marginBottom: '4px' }}>3. Outcomes Recorded</small>
           <strong style={{ fontSize: '16px', color: '#14532d' }}>
             {scopedLeads.filter(l => l.status?.toLowerCase() === 'qualified' || l.stage?.toUpperCase() === 'QUALIFIED').length} qualified ·{' '}
-            {scopedAppointments.filter(a => ['CONFIRMED', 'SCHEDULED', 'VISITED', 'ATTENDED', 'COMPLETED'].includes(a.status.toUpperCase())).length} confirmed
+            {scopedAppointments.filter(a => ['CONFIRMED', 'SCHEDULED'].includes(a.status.toUpperCase())).length} confirmed ·{' '}
+            {scopedAppointments.filter(a => ['VISITED', 'ATTENDED', 'COMPLETED'].includes(a.status.toUpperCase())).length} completed
           </strong>
-          <small style={{ color: '#166534', display: 'block' }}>Verified database records only</small>
+          <small style={{ color: '#166534', display: 'block' }}>Recorded workspace data</small>
         </div>
       </div>
       {/* Top Toolbar */}

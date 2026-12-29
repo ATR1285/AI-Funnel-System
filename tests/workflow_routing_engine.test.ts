@@ -3,6 +3,7 @@ import test from 'node:test'
 import app from '../worker/src/app.ts'
 import {
   assertWorkflowExecutionTransition,
+  executeWorkflowExecution,
   ingestWorkflowEvent,
   memoryWorkflowDeadLetters,
   memoryWorkflowExecutionsV2,
@@ -196,6 +197,44 @@ test('Module 04: Crash lease recovery skips completed steps and resumes incomple
   assert.equal(exec.state, 'completed')
   assert.equal(steps[1].status, 'completed')
   assert.equal(exec.claimed_by, 'recovery-worker')
+})
+
+test('Module 04: Timed-out step retries cleanly and skips completed steps without duplicate side effects', async () => {
+  const res = await ingestWorkflowEvent(
+    {},
+    {
+      workspace_id: WORKSPACE_A,
+      event_type: 'lead.created',
+      entity_type: 'lead',
+      entity_id: 'lead-timeout-idempotency-1',
+      idempotency_key: `timeout-idem-${Date.now()}`,
+      payload: { name: 'Timeout Retry Lead' },
+      executeNow: false,
+      source: 'test',
+      schema_version: '1.0',
+    }
+  )
+  const exec = res.executions[0]
+  const steps = memoryWorkflowSteps.filter((s) => s.execution_id === exec.id).sort((a, b) => a.step_index - b.step_index)
+  assert.equal(steps.length, 2)
+
+  // First attempt: step 1 succeeds, step 2 times out -> execution enters retrying with cleared lock
+  await executeWorkflowExecution({}, exec, undefined, { simulateStepTimeoutKey: steps[1].step_key })
+  assert.equal(exec.state, 'retrying')
+  assert.equal(exec.error_code, 'STEP_TIMEOUT')
+  assert.equal(exec.locked_until, null)
+  assert.equal(steps[0].status, 'completed')
+  assert.equal(steps[0].attempt, 1)
+  assert.equal(steps[1].status, 'retrying')
+  assert.equal(steps[1].attempt, 1)
+
+  // Second attempt (retry): step 1 is skipped (idempotent), step 2 completes cleanly
+  await executeWorkflowExecution({}, exec)
+  assert.equal(exec.state, 'completed')
+  assert.equal(exec.locked_until, null)
+  assert.equal(steps[0].attempt, 1, 'Completed step must not re-run on retry')
+  assert.equal(steps[1].attempt, 2, 'Timed-out step must retry exactly once')
+  assert.equal(steps[1].status, 'completed')
 })
 
 test('Module 04: Workflow definition versioning, disable toggle, admin RBAC, and AI Agent boundary', async () => {

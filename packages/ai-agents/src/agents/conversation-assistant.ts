@@ -110,6 +110,9 @@ export async function runConversationAssistantAgent(
         model: ctx.model,
         systemPrompt: [
           getAgentSystemPrompt('conversation-assistant'),
+          ctx.businessDna?.business_profile.conversion_objective?.trim()
+            ? `Workspace Conversion Objective: ${sanitizeUntrustedText(ctx.businessDna.business_profile.conversion_objective.trim(), 300)}`
+            : '',
           input.qualificationContext?.nextQuestion
             ? `Qualification follow-up: ask this missing-information question directly and do not replace it with a generic question: ${input.qualificationContext.nextQuestion}`
             : '',

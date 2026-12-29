@@ -75,7 +75,12 @@ export async function runFollowUpStrategyAgent(
     try {
       const res = await generateValidated(ctx.provider, {
         model: ctx.model,
-        systemPrompt: getAgentSystemPrompt('follow-up-strategy'),
+        systemPrompt: [
+          getAgentSystemPrompt('follow-up-strategy'),
+          ctx.businessDna?.business_profile.conversion_objective?.trim()
+            ? `Workspace Conversion Objective: ${sanitizeUntrustedText(ctx.businessDna.business_profile.conversion_objective.trim(), 300)}`
+            : '',
+        ].filter(Boolean).join('\n\n'),
         input: { ...safeInput, businessName, delayMinutes, dna: ctx.businessDna ?? null },
         outputSchema: followUpStrategyOutputSchema,
         timeoutMs: 20000,

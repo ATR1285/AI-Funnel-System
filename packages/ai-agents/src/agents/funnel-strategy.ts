@@ -43,7 +43,12 @@ export async function runFunnelStrategyAgent(
     try {
       const res = await generateValidated(ctx.provider, {
         model: ctx.model,
-        systemPrompt: getAgentSystemPrompt('funnel-strategy'),
+        systemPrompt: [
+          getAgentSystemPrompt('funnel-strategy'),
+          ctx.businessDna?.business_profile.conversion_objective?.trim()
+            ? `Workspace Conversion Objective: ${sanitizeUntrustedText(ctx.businessDna.business_profile.conversion_objective.trim(), 300)}`
+            : '',
+        ].filter(Boolean).join('\n\n'),
         input: { ...safeInput, businessName, dna: ctx.businessDna ?? null },
         outputSchema: funnelStrategyOutputSchema,
         timeoutMs: 25000,

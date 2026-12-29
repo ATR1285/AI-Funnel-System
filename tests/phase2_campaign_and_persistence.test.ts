@@ -338,3 +338,58 @@ test('Pipeline Execution Persistence — persists lead, onboarding, recovery, an
   const execsApex = (await listApex.json()) as { data: Array<{ id: string }> }
   assert.equal(execsApex.data.some((e) => e.id === leadBody.data.executionId), false)
 })
+
+test('Pipeline Follow-up Enqueue — links execution_id, marks delivery pending, and deduplicates retries without idempotencyKey', async () => {
+  const payload = {
+    pipelineType: 'lead',
+    leadId: 'lead-re-3',
+    channel: 'whatsapp',
+    bookingMode: 'manual',
+    autoBookThreshold: 100,
+    ignoreQuietHours: true,
+    hoursSinceLastActivity: 24,
+    attemptsSoFar: 0,
+    messagesSentLast24h: 0,
+    currentHourUtc: 14,
+  }
+
+  const firstRes = await app.request(
+    '/api/v1/ai-agents/pipeline/run',
+    { method: 'POST', headers: clientHeaders, body: JSON.stringify(payload) },
+    demoEnv
+  )
+  assert.equal(firstRes.status, 201)
+  const firstBody = (await firstRes.json()) as {
+    data: {
+      executionId: string
+      nextStep: string
+      queuedAction?: { id: string; execution_id: string; action_type: string; state: string; delivery_status: string }
+    }
+  }
+  assert.equal(firstBody.data.nextStep, 'follow_up')
+  assert.ok(firstBody.data.queuedAction, 'Eligible follow-up pipeline run must queue a scheduled action')
+  assert.equal(firstBody.data.queuedAction.execution_id, firstBody.data.executionId)
+  assert.equal(firstBody.data.queuedAction.action_type, 'whatsapp_dispatch')
+  assert.equal(firstBody.data.queuedAction.delivery_status, 'pending')
+
+  // Simulate an HTTP retry with NO idempotencyKey
+  const retryRes = await app.request(
+    '/api/v1/ai-agents/pipeline/run',
+    { method: 'POST', headers: clientHeaders, body: JSON.stringify(payload) },
+    demoEnv
+  )
+  assert.equal(retryRes.status, 201)
+  const retryBody = (await retryRes.json()) as {
+    data: {
+      executionId: string
+      queuedAction?: { id: string; execution_id: string; delivery_status: string }
+    }
+  }
+  assert.ok(retryBody.data.queuedAction)
+  assert.equal(
+    retryBody.data.queuedAction.id,
+    firstBody.data.queuedAction.id,
+    'Retry without idempotencyKey must deduplicate to the same scheduled job'
+  )
+  assert.equal(retryBody.data.queuedAction.delivery_status, 'pending')
+})

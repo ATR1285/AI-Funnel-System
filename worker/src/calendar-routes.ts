@@ -85,7 +85,9 @@ export function createCalendarRoutes<TEnv extends PrivilegedEnv>(deps: CalendarR
           google_calendar: {
             enabled_in_entitlement: ent.features.google_calendar_sync,
             connected: false,
-            mode: ent.features.google_calendar_sync ? 'oauth_ready' : 'disabled',
+            sync_active: false,
+            mode: ent.features.google_calendar_sync ? 'oauth_ready_not_wired' : 'disabled',
+            note: 'External Google Calendar sync is not wired into booking yet; internal availability is active.',
           },
           appointments: filtered,
           summary: {

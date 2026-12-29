@@ -304,7 +304,7 @@ export function IntegrationHub({ workspaceId }: { workspaceId: string }) {
       toolkitSlug: 'googlecalendar',
       name: 'Google Calendar',
       bgColor: '#eff6ff',
-      description: 'Sync real-time advisor calendar slots for automated Mode A tour bookings.',
+      description: 'OAuth account link for Google Calendar. Internal booking slots remain active until external calendar sync is wired.',
     },
     {
       id: 'hubspot',
@@ -332,7 +332,7 @@ export function IntegrationHub({ workspaceId }: { workspaceId: string }) {
       toolkitSlug: 'calendly',
       name: 'Calendly',
       bgColor: '#f0f9ff',
-      description: 'Connect Calendly event links and reconcile scheduled appointments automatically.',
+      description: 'OAuth account link for Calendly. Internal booking slots remain active until external calendar sync is wired.',
     },
     {
       id: 'slack',
@@ -564,8 +564,8 @@ export function IntegrationHub({ workspaceId }: { workspaceId: string }) {
             <h3 style={{ margin: 0, fontSize: '15px', fontWeight: 700 }}>1-Click Connected Tools (Composio OAuth)</h3>
             <p style={{ margin: '3px 0 0', fontSize: '12px', color: '#64748b' }}>
               {composioConfigured
-                ? 'Authorizes workspace tools directly via Composio Connect Link.'
-                : 'Demo mode active — test connecting tools below or set COMPOSIO_API_KEY in .env for live OAuth.'}
+                ? 'Authorizes workspace OAuth accounts via Composio. Booking and outbound dispatch still use each feature\'s active provider configuration.'
+                : 'Demo mode active — test connecting OAuth accounts below or set COMPOSIO_API_KEY in .env for live OAuth. Booking still uses internal availability.'}
             </p>
           </div>
         </div>
@@ -597,7 +597,7 @@ export function IntegrationHub({ workspaceId }: { workspaceId: string }) {
                       <strong style={{ fontSize: '13.5px', color: '#0f172a' }}>{tool.name}</strong>
                     </div>
                     <span className={`status-pill ${connected ? 'pill-green' : 'pill-neutral'}`}>
-                      {connected ? 'Connected' : 'Not Connected'}
+                      {connected ? 'OAuth Connected' : 'Not Connected'}
                     </span>
                   </div>
                   <p style={{ margin: 0, fontSize: '12px', color: '#475569', lineHeight: 1.45 }}>{tool.description}</p>

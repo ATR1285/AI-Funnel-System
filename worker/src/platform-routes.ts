@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { ingestWorkflowEvent } from './workflow-engine.ts'
 import { campaignJobCounts, queueCampaign } from './campaign-dispatch.ts'
 import { memoryEmailSuppressions } from './email-channel.ts'
-import type { ScheduledActionRecord } from './scheduler.ts'
+import { scheduleAction, type ScheduledActionRecord } from './scheduler.ts'
 import {
   campaignCreateSchema,
   followUpTaskCreateSchema,
@@ -539,7 +539,19 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
           optedOut: recoveryOptedOut,
           suppressed: recoverySuppressed,
           channelConsent: recoveryConsent,
-          hasConfirmedAppointment: false,
+          hasConfirmedAppointment: !configured(env)
+            ? deps.memoryAppointments.some(
+                (appointment) =>
+                  appointment.workspace_id === actor.workspaceId &&
+                  appointment.lead_id === recoveryLeadId &&
+                  appointment.id !== recoveryAppointment.id &&
+                  ['CONFIRMED', 'SCHEDULED', 'RESCHEDULED'].includes(String(appointment.status ?? '').toUpperCase())
+              )
+            : (await supabaseRequest<Array<{ id: string }>>(
+                env,
+                actor.accessToken,
+                `/rest/v1/appointments?select=id&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&lead_id=eq.${encodeURIComponent(recoveryLeadId)}&id=neq.${encodeURIComponent(String(recoveryAppointment.id))}&status=in.(confirmed,scheduled,rescheduled,CONFIRMED,SCHEDULED,RESCHEDULED)&limit=1`
+              )).length > 0,
           attemptNumber: body.attemptNumber,
           channel: recoveryChannel,
           messagesSentLast24h: body.messagesSentLast24h,
@@ -598,13 +610,50 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
       const resolvedChannel = body.channel === 'email' || body.channel === 'whatsapp' || body.channel === 'web_form' || body.channel === 'web_chat' || body.channel === 'instagram' || body.channel === 'messenger'
         ? body.channel
         : 'whatsapp'
-      const resolvedOptedOut = Boolean(body.optedOut || resolvedLeadRecord?.opt_out === true || prefs.opted_out === true)
-      const resolvedChannelConsent =
-        resolvedChannel === 'email'
-          ? (typeof prefs.email_consent === 'boolean' ? prefs.email_consent : body.channelConsent)
+      // Authoritative DB state always wins over permissive caller claims;
+      // restrictive caller flags (optedOut: true / suppressed: true) still fail closed.
+      const resolvedOptedOut = resolvedLeadRecord
+        ? resolvedLeadRecord.opt_out === true || prefs.opted_out === true || body.optedOut === true
+        : Boolean(body.optedOut)
+      const resolvedChannelConsent = resolvedLeadRecord
+        ? resolvedChannel === 'email'
+          ? prefs.email_consent === true
           : resolvedChannel === 'whatsapp'
-            ? (typeof prefs.whatsapp_consent === 'boolean' ? prefs.whatsapp_consent : body.channelConsent)
+            ? prefs.whatsapp_consent === true
             : body.channelConsent
+        : body.channelConsent
+      let resolvedSuppressed = Boolean(body.suppressed)
+      if (resolvedLeadRecord && (resolvedChannel === 'email' || resolvedChannel === 'whatsapp')) {
+        const leadContactId = resolvedChannel === 'email'
+          ? String(resolvedLeadRecord.email_normalized ?? '').toLowerCase()
+          : String(resolvedLeadRecord.whatsapp_number ?? resolvedLeadRecord.phone_normalized ?? '').toLowerCase()
+        if (leadContactId) {
+          if (!configured(env)) {
+            resolvedSuppressed ||= memorySuppressions.some((row) =>
+              row.workspace_id === actor.workspaceId &&
+              (row.channel === resolvedChannel || row.channel === 'all') &&
+              row.contact_identifier.toLowerCase() === leadContactId
+            ) || (resolvedChannel === 'email' && memoryEmailSuppressions.some(
+              (row) => row.email_normalized.toLowerCase() === leadContactId
+            ))
+          } else {
+            const supRows = await supabaseRequest<Array<{ contact_identifier: string }>>(
+              env,
+              actor.accessToken,
+              `/rest/v1/suppression_list?select=contact_identifier&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&channel=in.(${resolvedChannel},all)&contact_identifier=eq.${encodeURIComponent(leadContactId)}&limit=1`
+            )
+            resolvedSuppressed ||= supRows.length > 0
+            if (resolvedChannel === 'email') {
+              const emailRows = await supabaseRequest<Array<{ email_normalized: string }>>(
+                env,
+                actor.accessToken,
+                `/rest/v1/email_suppressions?select=email_normalized&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&email_normalized=eq.${encodeURIComponent(leadContactId)}&limit=1`
+              )
+              resolvedSuppressed ||= emailRows.length > 0
+            }
+          }
+        }
+      }
 
       // Production conversation context is always server-loaded. Caller history
       // is ignored; demo mode intentionally uses an empty server-controlled history.
@@ -666,7 +715,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
         requestedSlot: body.requestedSlot,
         timezone: body.timezone,
         optedOut: resolvedOptedOut,
-        suppressed: body.suppressed,
+        suppressed: resolvedSuppressed,
         channelConsent: resolvedChannelConsent,
         hasConfirmedAppointment: body.hasConfirmedAppointment,
         leadLifecycleStage: body.leadLifecycleStage ?? (typeof resolvedLeadRecord?.stage === 'string' ? resolvedLeadRecord.stage : undefined),
@@ -712,7 +761,7 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
         pipelineType: 'lead',
         model: ctx.model,
         leadId: body.leadId,
-          conversationId: trackedConversationId ?? body.conversationId,
+        conversationId: trackedConversationId ?? body.conversationId,
         startedAtMs,
         status: execStatus,
         outcome: result.nextStep,
@@ -723,6 +772,53 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
         channel: resolvedChannel,
         traceNodes: result.trace?.map((t) => t.node),
       })
+
+      if (
+        body.leadId &&
+        result.nextStep === 'follow_up' &&
+        result.followUpEligibility?.allowed === true &&
+        result.followUp?.should_send === true &&
+        result.followUp.message_body?.trim()
+      ) {
+        const dispatchChannel = result.followUp.recommended_channel === 'email' ? 'email' : 'whatsapp'
+        const delayMs = Math.max(0, result.followUp.delay_minutes ?? 0) * 60_000
+        const runAt = new Date(Date.now() + delayMs).toISOString()
+        // Never fall back to HTTP requestId, which changes on retries.
+        const stableKey = body.idempotencyKey || `${dispatchChannel}-${new Date().toISOString().slice(0, 13)}`
+        const idempotencyKey = `pipeline-followup:${body.leadId}:${stableKey}`
+        const scheduled = await scheduleAction(
+          env,
+          {
+            workspaceId: actor.workspaceId,
+            executionId,
+            actionType: dispatchChannel === 'email' ? 'email_dispatch' : 'whatsapp_dispatch',
+            entityType: 'lead',
+            entityId: body.leadId,
+            runAt,
+            idempotencyKey,
+            payload: {
+              lead_id: body.leadId,
+              execution_id: executionId,
+              evaluation_id: result.evaluationId ?? null,
+              channel: dispatchChannel,
+              subject: result.followUp.subject ?? 'Follow-up from Buildicy',
+              body: result.followUp.message_body,
+              source: 'lead_pipeline',
+            },
+          },
+          deps.memoryScheduledActions
+        )
+        if (scheduled) {
+          ;(result as typeof result & { queuedAction?: { id: string; execution_id: string; action_type: string; run_at: string; state: string; delivery_status: 'pending' } }).queuedAction = {
+            id: scheduled.id,
+            execution_id: executionId,
+            action_type: scheduled.action_type,
+            run_at: scheduled.run_at,
+            state: scheduled.state,
+            delivery_status: 'pending',
+          }
+        }
+      }
 
       return c.json({ data: { ...result, executionId } }, 201)
     } catch (error) {
