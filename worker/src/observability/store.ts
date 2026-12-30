@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { parseEnv } from 'node:util'
 import { setAgentObserver } from '../../../packages/ai-agents/src/orchestration/observe.ts'
 
 export type State = 'running' | 'passed' | 'failed' | 'fallback' | 'skipped'
@@ -52,7 +53,18 @@ export function safeRun(run: Run): Run {
 }
 
 const week = 7 * 86400_000
-export async function openStore(path?: string) {
+export function mirrorConfig(env = process.env) {
+  if (env.OBS_SUPABASE_URL || env.OBS_SUPABASE_SERVICE_ROLE_KEY) {
+    return {url:env.OBS_SUPABASE_URL, key:env.OBS_SUPABASE_SERVICE_ROLE_KEY}
+  }
+  if (env.OBS_USE_PROJECT_SUPABASE === 'true' && existsSync('.env')) {
+    const project = parseEnv(readFileSync('.env','utf8'))
+    return {url:project.SUPABASE_URL, key:project.SUPABASE_SERVICE_ROLE_KEY}
+  }
+  return {}
+}
+
+export async function openStore(path?: string, remote: {url?:string; key?:string} = {}) {
   const { DatabaseSync } = await import('node:sqlite')
   if (!path) {
     const dir = join(tmpdir(), '.buildicy')
@@ -65,8 +77,8 @@ export async function openStore(path?: string) {
   purge()
   db.exec("UPDATE observability_runs SET status='failed', body=json_set(body,'$.status','failed','$.output','Server restarted during run') WHERE status='running'")
   const timer = setInterval(purge, 60_000).unref()
-  const url = process.env.OBS_SUPABASE_URL
-  const key = process.env.OBS_SUPABASE_SERVICE_ROLE_KEY
+  const url = remote.url?.replace(/\/+$/, '')
+  const key = remote.key
   let mirror = url && key ? 'Pending' : 'Disabled'
   function save(run: Run) {
     const safe = safeRun(run)
@@ -76,9 +88,9 @@ export async function openStore(path?: string) {
     if (url && key && run.status !== 'running') {
       void fetch(url + '/rest/v1/observability_runs', {
         method:'POST', redirect:'error', signal:AbortSignal.timeout(5000),
-        headers:{ apikey:key, Authorization:'Bearer '+key, 'Content-Type':'application/json' },
+        headers:{ apikey:key, ...(key.startsWith('sb_secret_') ? {} : {Authorization:'Bearer '+key}), 'Content-Type':'application/json' },
         body:JSON.stringify({ id:run.id, created_at:new Date(run.time), source:run.source, name:run.name, status:run.status, duration_ms:run.ms, payload:safe })
-      }).then(r => { mirror = r.ok ? 'Connected' : 'HTTP '+r.status }).catch(() => { mirror = 'Unavailable' })
+      }).then(r => { mirror = r.ok ? 'Connected' : r.status === 404 ? 'Table unavailable · check migration' : 'HTTP '+r.status }).catch(() => { mirror = 'Unavailable' })
     }
   }
   setAgentObserver(({name,input,result,failed,durationMs,model}) => {

@@ -20,4 +20,6 @@ The local SQLite observability_runs table is stored in the OS temporary director
 
 To enable the optional Supabase copy, apply supabase/migrations/202612300001_observability.sql to the intended AI Funnel System database with pg_cron enabled. Set OBS_SUPABASE_URL and OBS_SUPABASE_SERVICE_ROLE_KEY on the API only and restart. The dashboard reads local history. Completed runs are mirrored asynchronously on a best-effort basis. The indicator reports the most recent write and there is no automatic backfill.
 
+For the same Supabase project as the application, set OBS_USE_PROJECT_SUPABASE=true in .env.observability instead of duplicating credentials. The server reads only the URL and service role key from .env for the mirror. Explicit OBS_SUPABASE settings override this option. Debug runs never execute SQL migrations.
+
 Run node --import tsx --test tests/observability.test.ts to check access, isolation, redaction, recording and expiry.

@@ -26,9 +26,9 @@ const { serve } = await import('@hono/node-server')
 let handler: (request: Request) => Response | Promise<Response> = app.fetch
 if (process.env.OBS_PASSWORD && DEMO_MODE === 'true') {
   try {
-    const { openStore } = await import('./observability/store.ts')
+    const { openStore, mirrorConfig } = await import('./observability/store.ts')
     const { monitor } = await import('./observability/server.ts')
-    handler = monitor(await openStore(), process.env.OBS_PASSWORD, app.fetch)
+    handler = monitor(await openStore(undefined, mirrorConfig()), process.env.OBS_PASSWORD, app.fetch)
   } catch (error) {
     console.warn('Local debugger unavailable. Use Node 24 and a writable temp directory.', (error as Error).name)
   }

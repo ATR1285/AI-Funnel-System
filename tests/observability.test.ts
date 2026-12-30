@@ -7,6 +7,26 @@ import { observed } from '../packages/ai-agents/src/orchestration/observe.ts'
 
 const base='http://localhost/api/v1/observability/'
 const headers={'Content-Type':'application/json','X-Buildicy-Debug':'1'}
+test('Supabase receives one sanitized row per finished run including nested steps',async t=>{
+  const store=await openStore(':memory:',{url:'https://example.invalid/',key:'sb_secret_test'})
+  t.after(()=>store.close())
+  const send=t.mock.method(globalThis,'fetch',async()=>new Response(null,{status:201}))
+  const run=begin('lead','sandbox',{leadName:'Test Person'})
+  store.save(run)
+  assert.equal(send.mock.callCount(),0)
+  run.steps.push({name:'lead-scoring',status:'passed',ms:3,output:{score:87,email:'test@example.org'}})
+  run.status='passed'
+  store.save(run)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(send.mock.callCount(),1)
+  const [url,options]=send.mock.calls[0].arguments
+  assert.equal(url,'https://example.invalid/rest/v1/observability_runs')
+  assert.equal(options.headers.apikey,'sb_secret_test')
+  assert.equal(options.headers.Authorization,undefined)
+  assert.doesNotMatch(options.body,/Test Person|test@example.org/)
+  assert.equal(JSON.parse(options.body).payload.steps[0].output.score,87)
+  assert.equal(store.mirror,'Connected')
+})
 test('debugger requires a server session and rejects cross-site requests, arbitrary commands and replay after logout',async t=>{
   const store=await openStore(':memory:')
   t.after(()=>store.close())
