@@ -235,12 +235,13 @@ test('Phase 3.2 — C & D: DNA versioning, append-only persistence, and idempote
   const d1Retry = (await p1Retry.json() as { data: { evaluationId: string } }).data
   assert.equal(d1Retry.evaluationId, d1.evaluationId, 'Idempotent retry must return the same evaluationId')
 
-  // Submit pending v2 (raises min budget to ₹2 crore) -> pipeline must STILL use v1!
-  await app.request('/api/v1/business-dna', {
+  // Submit pending v2 (raises min budget to ₹2 crore) via admin -> pipeline must STILL use v1!
+  const putV2Res = await app.request(`/api/v1/business-dna?workspace_id=${ws.id}`, {
     method: 'PUT',
-    headers: ownerHeaders,
+    headers: { ...adminHeaders, 'X-Workspace-Id': ws.id },
     body: JSON.stringify(realEstateDna(20_000_000, 'Realty v2 PENDING')),
   }, demoEnv)
+  assert.equal(putV2Res.status, 200)
   const pPending = await app.request('/api/v1/ai-agents/pipeline/run', {
     method: 'POST',
     headers: ownerHeaders,

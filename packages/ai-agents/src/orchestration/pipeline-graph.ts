@@ -177,6 +177,31 @@ function buildLeadPipelineGraph() {
           }],
         }
       }
+      const handoverTriggers = state.ctx.businessDna?.business_rules_and_restrictions.handover_triggers ?? []
+      const combinedText = `${state.input.latestMessage ?? ''} ${state.input.serviceInquiry ?? ''}`.toLowerCase()
+      const matchedTrigger = combinedText.trim()
+        ? handoverTriggers.find((t) => {
+            const needle = t.trim().toLowerCase()
+            return needle.length >= 3 && combinedText.includes(needle)
+          })
+        : undefined
+      if (matchedTrigger) {
+        const handover = shouldHandoverToHuman({ requiresHuman: true })
+        return {
+          nextStep: 'human_handover' as const,
+          handoverDecision: {
+            ...handover,
+            allowed: true,
+            reason: `Matched workspace handover trigger: ${matchedTrigger}`,
+            metadata: { ...handover.metadata, trigger: matchedTrigger },
+          },
+          trace: [{
+            node: 'policy_guard',
+            status: 'completed' as const,
+            detail: `Matched tenant handover trigger "${matchedTrigger}" in workspace ${state.ctx.workspaceId}`,
+          }],
+        }
+      }
       return {
         trace: [{
           node: 'policy_guard',
@@ -576,8 +601,13 @@ function buildLeadPipelineGraph() {
     .addEdge(START, 'policy_guard')
     .addConditionalEdges(
       'policy_guard',
-      (state: PipelineState) => (state.input.optedOut || state.input.suppressed ? END : 'lead_qualification'),
-      { lead_qualification: 'lead_qualification', [END]: END }
+      (state: PipelineState) =>
+        state.input.optedOut || state.input.suppressed
+          ? END
+          : state.nextStep === 'human_handover'
+            ? 'human_handover'
+            : 'lead_qualification',
+      { lead_qualification: 'lead_qualification', human_handover: 'human_handover', [END]: END }
     )
     .addConditionalEdges(
       'lead_qualification',

@@ -85,6 +85,7 @@ export function BusinessDnaPanel({
   const [newOffering, setNewOffering] = useState('')
   const [newRule, setNewRule] = useState('')
   const [newRestriction, setNewRestriction] = useState('')
+  const [newHandoverTrigger, setNewHandoverTrigger] = useState('')
   const [newDocName, setNewDocName] = useState('')
   const [newDocCategory, setNewDocCategory] = useState<'pdf' | 'brochure' | 'faq' | 'price_list' | 'policy'>('pdf')
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
@@ -862,97 +863,191 @@ export function BusinessDnaPanel({
             </div>
           )}
 
-          {step === 6 && (
-            <div className="dna-form-section">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '8px', flexWrap: 'wrap' }}>
-                <h3 style={{ margin: 0 }}>6. Business Rules &amp; AI Restrictions</h3>
-                <HumanOnlyBadge />
-              </div>
+          {step === 6 && (() => {
+            const isStep6ClientLocked = mode === 'client' && dnaQuery.data?.status === 'approved'
+            const rules = draft.business_rules_and_restrictions.qualification_rules
+            const restrictions = draft.business_rules_and_restrictions.ai_restrictions
+            const triggers = draft.business_rules_and_restrictions.handover_triggers ?? []
 
-              <div className="dna-human-guard-banner">
-                <Lock size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-                <div>
-                  <strong>Human &amp; Compliance Controlled — Never Auto-Filled by AI:</strong> Qualification rules and strict AI restrictions define legal and operational boundaries, so they must always be entered or verified directly by you.
+            const addRule = () => {
+              if (isStep6ClientLocked || !newRule.trim()) return
+              markHuman('business_rules_and_restrictions.qualification_rules')
+              setDraft({
+                ...draft,
+                business_rules_and_restrictions: {
+                  ...draft.business_rules_and_restrictions,
+                  qualification_rules: [...rules, newRule.trim()],
+                },
+              })
+              setNewRule('')
+            }
+            const addRestriction = () => {
+              if (isStep6ClientLocked || !newRestriction.trim()) return
+              markHuman('business_rules_and_restrictions.ai_restrictions')
+              setDraft({
+                ...draft,
+                business_rules_and_restrictions: {
+                  ...draft.business_rules_and_restrictions,
+                  ai_restrictions: [...restrictions, newRestriction.trim()],
+                },
+              })
+              setNewRestriction('')
+            }
+            const addTrigger = () => {
+              if (isStep6ClientLocked || !newHandoverTrigger.trim()) return
+              markHuman('business_rules_and_restrictions.handover_triggers')
+              setDraft({
+                ...draft,
+                business_rules_and_restrictions: {
+                  ...draft.business_rules_and_restrictions,
+                  handover_triggers: [...triggers, newHandoverTrigger.trim()],
+                },
+              })
+              setNewHandoverTrigger('')
+            }
+
+            return (
+              <div className="dna-form-section">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '8px', flexWrap: 'wrap' }}>
+                  <h3 style={{ margin: 0 }}>6. Business Rules &amp; AI Restrictions</h3>
+                  <HumanOnlyBadge />
                 </div>
-              </div>
 
-              <label>
-                <span className="dna-label-row">
-                  <span>Qualification Rules</span>
-                  <OriginBadge origin={provenance['business_rules_and_restrictions.qualification_rules']} />
-                </span>
-                <ul className="dna-bullet-list">
-                  {draft.business_rules_and_restrictions.qualification_rules.map((r, i) => (
-                    <li key={i}>
-                      <span>{r}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          markHuman('business_rules_and_restrictions.qualification_rules')
-                          setDraft({ ...draft, business_rules_and_restrictions: { ...draft.business_rules_and_restrictions, qualification_rules: draft.business_rules_and_restrictions.qualification_rules.filter((_, idx) => idx !== i) } })
-                        }}
-                      >
-                        <Trash2 size={12} />
+                <div className="dna-human-guard-banner">
+                  <Lock size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                  <div>
+                    <strong>Tenant-Specific &amp; Human Controlled — Never Auto-Filled by AI:</strong> These rules belong only to this workspace and are reviewed by Buildicy before going live. Platform-wide safety checks (consent, opt-out, suppression, and cross-workspace isolation) remain enforced automatically in the backend.
+                  </div>
+                </div>
+
+                {isStep6ClientLocked && (
+                  <div style={{ marginTop: '12px', padding: '10px 14px', borderRadius: '8px', background: '#eff6ff', border: '1px solid #bfdbfe', color: '#1e3a8a', fontSize: '12.5px', lineHeight: 1.45 }}>
+                    <strong>Approved &amp; Active (Read-Only):</strong> Your business rules are locked for live AI safety. To update them, submit a request from the <strong>Request Changes</strong> tab so the Buildicy team can review and publish a new version.
+                  </div>
+                )}
+
+                <label style={{ marginTop: '14px', display: 'block' }}>
+                  <span className="dna-label-row">
+                    <span>Qualification Rules</span>
+                    <OriginBadge origin={provenance['business_rules_and_restrictions.qualification_rules']} />
+                  </span>
+                  <ul className="dna-bullet-list">
+                    {rules.map((r, i) => (
+                      <li key={i}>
+                        <span>{r}</span>
+                        {!isStep6ClientLocked && (
+                          <button
+                            type="button"
+                            aria-label={`Remove qualification rule ${i + 1}`}
+                            onClick={() => {
+                              markHuman('business_rules_and_restrictions.qualification_rules')
+                              setDraft({ ...draft, business_rules_and_restrictions: { ...draft.business_rules_and_restrictions, qualification_rules: rules.filter((_, idx) => idx !== i) } })
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                  {!isStep6ClientLocked && (
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <input
+                        style={{ flex: 1, minWidth: 0 }}
+                        value={newRule}
+                        onChange={e => setNewRule(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addRule() } }}
+                        placeholder="Add business qualification rule..."
+                      />
+                      <button type="button" className="secondary-button" onClick={addRule}>
+                        <Plus size={14} /> Add
                       </button>
-                    </li>
-                  ))}
-                </ul>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <input value={newRule} onChange={e => setNewRule(e.target.value)} placeholder="Add business qualification rule..." />
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => {
-                      if (!newRule.trim()) return
-                      markHuman('business_rules_and_restrictions.qualification_rules')
-                      setDraft({ ...draft, business_rules_and_restrictions: { ...draft.business_rules_and_restrictions, qualification_rules: [...draft.business_rules_and_restrictions.qualification_rules, newRule.trim()] } })
-                      setNewRule('')
-                    }}
-                  >
-                    <Plus size={14} /> Add
-                  </button>
-                </div>
-              </label>
+                    </div>
+                  )}
+                </label>
 
-              <label style={{ marginTop: '14px', display: 'block' }}>
-                <span className="dna-label-row">
-                  <span>Strict AI Restrictions (What AI must NEVER do)</span>
-                  <OriginBadge origin={provenance['business_rules_and_restrictions.ai_restrictions']} />
-                </span>
-                <ul className="dna-bullet-list">
-                  {draft.business_rules_and_restrictions.ai_restrictions.map((r, i) => (
-                    <li key={i}>
-                      <span>{r}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          markHuman('business_rules_and_restrictions.ai_restrictions')
-                          setDraft({ ...draft, business_rules_and_restrictions: { ...draft.business_rules_and_restrictions, ai_restrictions: draft.business_rules_and_restrictions.ai_restrictions.filter((_, idx) => idx !== i) } })
-                        }}
-                      >
-                        <Trash2 size={12} />
+                <label style={{ marginTop: '14px', display: 'block' }}>
+                  <span className="dna-label-row">
+                    <span>Strict AI Restrictions (What AI must NEVER do)</span>
+                    <OriginBadge origin={provenance['business_rules_and_restrictions.ai_restrictions']} />
+                  </span>
+                  <ul className="dna-bullet-list">
+                    {restrictions.map((r, i) => (
+                      <li key={i}>
+                        <span>{r}</span>
+                        {!isStep6ClientLocked && (
+                          <button
+                            type="button"
+                            aria-label={`Remove AI restriction ${i + 1}`}
+                            onClick={() => {
+                              markHuman('business_rules_and_restrictions.ai_restrictions')
+                              setDraft({ ...draft, business_rules_and_restrictions: { ...draft.business_rules_and_restrictions, ai_restrictions: restrictions.filter((_, idx) => idx !== i) } })
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                  {!isStep6ClientLocked && (
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <input
+                        style={{ flex: 1, minWidth: 0 }}
+                        value={newRestriction}
+                        onChange={e => setNewRestriction(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addRestriction() } }}
+                        placeholder="Add AI guardrail or restriction..."
+                      />
+                      <button type="button" className="secondary-button" onClick={addRestriction}>
+                        <Plus size={14} /> Add
                       </button>
-                    </li>
-                  ))}
-                </ul>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <input value={newRestriction} onChange={e => setNewRestriction(e.target.value)} placeholder="Add AI guardrail or restriction..." />
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => {
-                      if (!newRestriction.trim()) return
-                      markHuman('business_rules_and_restrictions.ai_restrictions')
-                      setDraft({ ...draft, business_rules_and_restrictions: { ...draft.business_rules_and_restrictions, ai_restrictions: [...draft.business_rules_and_restrictions.ai_restrictions, newRestriction.trim()] } })
-                      setNewRestriction('')
-                    }}
-                  >
-                    <Plus size={14} /> Add
-                  </button>
-                </div>
-              </label>
-            </div>
-          )}
+                    </div>
+                  )}
+                </label>
+
+                <label style={{ marginTop: '14px', display: 'block' }}>
+                  <span className="dna-label-row">
+                    <span>Human Handover Triggers</span>
+                    <OriginBadge origin={provenance['business_rules_and_restrictions.handover_triggers']} />
+                  </span>
+                  <ul className="dna-bullet-list">
+                    {triggers.map((t, i) => (
+                      <li key={i}>
+                        <span>{t}</span>
+                        {!isStep6ClientLocked && (
+                          <button
+                            type="button"
+                            aria-label={`Remove handover trigger ${i + 1}`}
+                            onClick={() => {
+                              markHuman('business_rules_and_restrictions.handover_triggers')
+                              setDraft({ ...draft, business_rules_and_restrictions: { ...draft.business_rules_and_restrictions, handover_triggers: triggers.filter((_, idx) => idx !== i) } })
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                  {!isStep6ClientLocked && (
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <input
+                        style={{ flex: 1, minWidth: 0 }}
+                        value={newHandoverTrigger}
+                        onChange={e => setNewHandoverTrigger(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addTrigger() } }}
+                        placeholder="Add trigger that escalates to a human (e.g., Deal > $4M, Custom NDA)..."
+                      />
+                      <button type="button" className="secondary-button" onClick={addTrigger}>
+                        <Plus size={14} /> Add
+                      </button>
+                    </div>
+                  )}
+                </label>
+              </div>
+            )
+          })()}
 
           {step === 7 && (
             <div className="dna-form-section">

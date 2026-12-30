@@ -132,8 +132,9 @@ test('Phase 3.1 — Tests A, B, C, E: DNA v1 approval, pending v2 keeps v1 activ
   assert.equal(execV1.dnaVersion, 1)
   assert.ok(execV1.output.reply_text.includes('Alpha Realty v1') || execV1.output.reply_text.includes('Luxury Villas'))
 
-  // Test B: Client submits updated DNA v2 (pending approval) -> AI MUST still use v1
+  // Test B: Client submits updated DNA v2 (keeping approved rules locked) -> AI MUST still use v1
   const v2Dna = makeDnaPayload('Alpha Realty v2 PENDING', 'Skyline Penthouses', 2_500_000, 'Chennai')
+  v2Dna.business_rules_and_restrictions = v1Dna.business_rules_and_restrictions
   const putV2 = await app.request('/api/v1/business-dna', {
     method: 'PUT',
     headers: ownerHeaders,
@@ -360,4 +361,178 @@ test('Phase 3.1 — Tests G & H: Cross-workspace isolation & pipeline DNA versio
   assert.equal(pipeResult.qualification?.classification, 'qualified')
   assert.equal(pipeResult.nextStep, 'booking')
   assert.ok(!pipeResult.conversation?.reply_text.includes('Alpha Clinic v2 PENDING'))
+})
+
+test('Phase 3.1 — Two-workspace Business DNA isolation keeps rules, restrictions, and handover triggers strictly separated', async () => {
+  const stamp = Date.now()
+  const tenantA = await createIsolatedWorkspaceWithOwner('Isolation Tenant A', `iso-a-${stamp}@example.com`)
+  const tenantB = await createIsolatedWorkspaceWithOwner('Isolation Tenant B', `iso-b-${stamp}@example.com`)
+
+  const dnaA = makeDnaPayload('Tenant A Clinic', 'Dental Implants', 50_000, 'Chennai')
+  dnaA.business_rules_and_restrictions = {
+    qualification_rules: ['Tenant A only: Minimum treatment budget 50k INR'],
+    ai_restrictions: ['Tenant A only: Never give medical diagnoses'],
+    handover_triggers: ['Tenant A only: Patient asks for surgeon callback'],
+  }
+
+  const dnaB = makeDnaPayload('Tenant B Realty', 'Seafront Villas', 2_500_000, 'Dubai')
+  dnaB.business_rules_and_restrictions = {
+    qualification_rules: ['Tenant B only: Cash buyers above $2.5M'],
+    ai_restrictions: ['Tenant B only: Never share off-market deed numbers'],
+    handover_triggers: ['Tenant B only: Institutional bulk purchase'],
+  }
+
+  const putA = await app.request('/api/v1/business-dna', {
+    method: 'PUT',
+    headers: tenantA.ownerHeaders,
+    body: JSON.stringify(dnaA),
+  }, demoEnv)
+  assert.equal(putA.status, 200)
+
+  const putB = await app.request('/api/v1/business-dna', {
+    method: 'PUT',
+    headers: tenantB.ownerHeaders,
+    body: JSON.stringify(dnaB),
+  }, demoEnv)
+  assert.equal(putB.status, 200)
+
+  // Tenant A attempting to read Tenant B's DNA must be denied 403
+  const crossGetA = await app.request(`/api/v1/business-dna?workspace_id=${tenantB.ws.id}`, {
+    method: 'GET',
+    headers: { ...tenantA.ownerHeaders, 'X-Workspace-Id': tenantB.ws.id },
+  }, demoEnv)
+  assert.equal(crossGetA.status, 403)
+
+  // Tenant A attempting to overwrite Tenant B's DNA must be denied 403
+  const crossPutA = await app.request(`/api/v1/business-dna?workspace_id=${tenantB.ws.id}`, {
+    method: 'PUT',
+    headers: { ...tenantA.ownerHeaders, 'X-Workspace-Id': tenantB.ws.id },
+    body: JSON.stringify(dnaA),
+  }, demoEnv)
+  assert.equal(crossPutA.status, 403)
+
+  // Each tenant reads only its own exact rules, restrictions, and handover triggers
+  const getA = await app.request('/api/v1/business-dna', {
+    method: 'GET',
+    headers: tenantA.ownerHeaders,
+  }, demoEnv)
+  assert.equal(getA.status, 200)
+  const bodyA = (await getA.json()) as { data: { dna: typeof dnaA } }
+  assert.deepEqual(bodyA.data.dna.business_rules_and_restrictions.qualification_rules, dnaA.business_rules_and_restrictions.qualification_rules)
+  assert.deepEqual(bodyA.data.dna.business_rules_and_restrictions.ai_restrictions, dnaA.business_rules_and_restrictions.ai_restrictions)
+  assert.deepEqual(bodyA.data.dna.business_rules_and_restrictions.handover_triggers, dnaA.business_rules_and_restrictions.handover_triggers)
+
+  const getB = await app.request('/api/v1/business-dna', {
+    method: 'GET',
+    headers: tenantB.ownerHeaders,
+  }, demoEnv)
+  assert.equal(getB.status, 200)
+  const bodyB = (await getB.json()) as { data: { dna: typeof dnaB } }
+  assert.deepEqual(bodyB.data.dna.business_rules_and_restrictions.qualification_rules, dnaB.business_rules_and_restrictions.qualification_rules)
+  assert.deepEqual(bodyB.data.dna.business_rules_and_restrictions.ai_restrictions, dnaB.business_rules_and_restrictions.ai_restrictions)
+  assert.deepEqual(bodyB.data.dna.business_rules_and_restrictions.handover_triggers, dnaB.business_rules_and_restrictions.handover_triggers)
+})
+
+test('Phase 3.1 — Brand-new workspace starts with empty Business DNA (no leaked demo documents or rules)', async () => {
+  const stamp = Date.now()
+  const fresh = await createIsolatedWorkspaceWithOwner('Fresh Blank Tenant', `fresh-${stamp}@example.com`)
+  const res = await app.request('/api/v1/business-dna', {
+    method: 'GET',
+    headers: fresh.ownerHeaders,
+  }, demoEnv)
+  assert.equal(res.status, 200)
+  const body = (await res.json()) as {
+    data: {
+      status: string
+      completeness_score: number
+      dna: {
+        business_profile: { business_name: string }
+        documents: unknown[]
+        services_and_products: { offerings: unknown[] }
+        business_rules_and_restrictions: {
+          qualification_rules: unknown[]
+          ai_restrictions: unknown[]
+          handover_triggers: unknown[]
+        }
+      }
+    }
+  }
+  assert.equal(body.data.status, 'draft')
+  assert.equal(body.data.completeness_score, 0)
+  assert.equal(body.data.dna.business_profile.business_name, 'Fresh Blank Tenant')
+  assert.deepEqual(body.data.dna.documents, [])
+  assert.deepEqual(body.data.dna.services_and_products.offerings, [])
+  assert.deepEqual(body.data.dna.business_rules_and_restrictions.qualification_rules, [])
+  assert.deepEqual(body.data.dna.business_rules_and_restrictions.ai_restrictions, [])
+  assert.deepEqual(body.data.dna.business_rules_and_restrictions.handover_triggers, [])
+  assert.ok(!JSON.stringify(body.data.dna).includes('Prestige'), 'Demo seed data must never leak into a new workspace')
+})
+
+test('Phase 3.1 — Direct client PUT cannot alter approved business rules, restrictions, or handover triggers (409)', async () => {
+  const stamp = Date.now()
+  const { ws, ownerHeaders } = await createIsolatedWorkspaceWithOwner('Locked Rules Tenant', `locked-${stamp}@example.com`)
+  const approvedDna = makeDnaPayload('Locked Rules Biz', 'Consulting', 100_000, 'Mumbai')
+  approvedDna.business_rules_and_restrictions = {
+    qualification_rules: ['Min 100k budget'],
+    ai_restrictions: ['Never promise ROI guarantees'],
+    handover_triggers: ['custom NDA'],
+  }
+
+  const saveDraft = await app.request('/api/v1/business-dna', {
+    method: 'PUT',
+    headers: ownerHeaders,
+    body: JSON.stringify(approvedDna),
+  }, demoEnv)
+  assert.equal(saveDraft.status, 200)
+
+  const approveRes = await app.request(`/api/v1/admin/business-dna/${ws.id}/approve`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ notes: 'Approved for live' }),
+  }, demoEnv)
+  assert.equal(approveRes.status, 200)
+
+  // Client attempts direct PUT modifying approved rules -> 409 APPROVED_RULES_LOCKED
+  const tampered = structuredClone(approvedDna)
+  tampered.business_rules_and_restrictions.ai_restrictions = []
+  const tamperRes = await app.request('/api/v1/business-dna', {
+    method: 'PUT',
+    headers: ownerHeaders,
+    body: JSON.stringify(tampered),
+  }, demoEnv)
+  assert.equal(tamperRes.status, 409)
+  const tamperJson = (await tamperRes.json()) as { error: { code: string } }
+  assert.equal(tamperJson.error.code, 'APPROVED_RULES_LOCKED')
+
+  // Two-save bypass attempt: first flip status to draft with unchanged rules, then try altering rules -> STILL 409
+  const draftUnchanged = await app.request('/api/v1/business-dna', {
+    method: 'PUT',
+    headers: ownerHeaders,
+    body: JSON.stringify({ ...approvedDna, client_approved: false }),
+  }, demoEnv)
+  assert.equal(draftUnchanged.status, 200)
+  const bypassRes = await app.request('/api/v1/business-dna', {
+    method: 'PUT',
+    headers: ownerHeaders,
+    body: JSON.stringify({ ...tampered, client_approved: false }),
+  }, demoEnv)
+  assert.equal(bypassRes.status, 409, 'Two-save draft transition must not bypass approved-rules lock')
+
+  // Tenant handover trigger deterministically routes pipeline to human_handover
+  const ctx: AgentContext = {
+    workspaceId: ws.id,
+    dnaWorkspaceId: ws.id,
+    model: 'gpt-4o-mini',
+    dnaApproved: true,
+    dnaVersion: 1,
+    businessDna: approvedDna,
+  }
+  const pipeRes = await runLeadPipelineGraph(ctx, {
+    leadName: 'Enterprise Buyer',
+    serviceInquiry: 'We need a custom NDA before sharing requirements',
+    channel: 'whatsapp',
+  })
+  assert.equal(pipeRes.nextStep, 'human_handover')
+  assert.equal(pipeRes.handoverDecision?.allowed, true)
+  assert.equal(pipeRes.handoverDecision?.metadata?.trigger, 'custom NDA')
 })

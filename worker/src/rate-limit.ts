@@ -177,13 +177,48 @@ export function createRateLimitMiddleware<TEnv extends PrivilegedEnv>(options: {
         )
       }
     } catch (err) {
-      // Rate limiter backend outage must be logged with correlation context
+      // Rate limiter backend outage must never fail open: fall back to the bounded
+      // in-memory store, and fail closed (503) if even fallback evaluation fails.
       logEvent('error', 'rate_limit_check_failed', {
         requestId,
         policy: options.policy.id,
         path: c.req.path,
         error: err,
       })
+      try {
+        const fallback = await (options.store ?? defaultDemoRateLimitStore).check(
+          `${options.policy.id}:${scopeKey}`,
+          options.policy.windowSeconds,
+          options.policy.maxRequests
+        )
+        c.header('X-RateLimit-Limit', String(fallback.limit))
+        c.header('X-RateLimit-Remaining', String(fallback.remaining))
+        c.header('X-RateLimit-Reset', String(fallback.resetAtEpochSeconds))
+        if (!fallback.allowed) {
+          c.header('Retry-After', String(fallback.retryAfterSeconds))
+          return c.json(
+            {
+              error: {
+                code: 'RATE_LIMIT_EXCEEDED',
+                message: 'Too many requests. Please wait before retrying.',
+                requestId,
+              },
+            },
+            429
+          )
+        }
+      } catch {
+        return c.json(
+          {
+            error: {
+              code: 'RATE_LIMIT_UNAVAILABLE',
+              message: 'Rate limit service is temporarily unavailable.',
+              requestId,
+            },
+          },
+          503
+        )
+      }
     }
 
     return next()

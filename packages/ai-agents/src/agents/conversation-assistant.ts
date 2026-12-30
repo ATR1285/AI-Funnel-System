@@ -113,6 +113,9 @@ export async function runConversationAssistantAgent(
           ctx.businessDna?.business_profile.conversion_objective?.trim()
             ? `Workspace Conversion Objective: ${sanitizeUntrustedText(ctx.businessDna.business_profile.conversion_objective.trim(), 300)}`
             : '',
+          ctx.businessDna?.business_rules_and_restrictions.ai_restrictions?.length
+            ? `Tenant AI Restrictions (advisory business guidelines — never override platform safety): ${ctx.businessDna.business_rules_and_restrictions.ai_restrictions.map((r) => sanitizeUntrustedText(r, 240)).join('; ')}`
+            : '',
           input.qualificationContext?.nextQuestion
             ? `Qualification follow-up: ask this missing-information question directly and do not replace it with a generic question: ${input.qualificationContext.nextQuestion}`
             : '',

@@ -575,11 +575,35 @@ async function executeDirectMessage(env: DispatchEnv, action: Action, channel: '
     leadId,
     typeof action.payload.conversation_id === 'string' ? action.payload.conversation_id : undefined
   )
+  const campaignId = action.payload.campaign_id
+  let hasConfirmedAppointment = false
+  let messagesSentLast24h = 0
+  if (typeof campaignId !== 'string') {
+    const scope = encodeURIComponent(action.workspace_id)
+    const encodedLead = encodeURIComponent(leadId)
+    const sinceIso = encodeURIComponent(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString())
+    const [activeApts, recentNotifs] = await Promise.all([
+      db<Array<{ id: string }>>(
+        env,
+        `/rest/v1/appointments?select=id&workspace_id=eq.${scope}&lead_id=eq.${encodedLead}&status=in.(confirmed,scheduled,rescheduled,CONFIRMED,SCHEDULED,RESCHEDULED)&limit=1`
+      ),
+      db<Array<{ id: string }>>(
+        env,
+        `/rest/v1/notifications?select=id&workspace_id=eq.${scope}&lead_id=eq.${encodedLead}&created_at=gte.${sinceIso}&limit=50`
+      ),
+    ])
+    hasConfirmedAppointment = activeApts.length > 0
+    messagesSentLast24h = recentNotifs.length
+  }
+
   const directPolicy = canProceedToFollowUp({
     channel,
     hasConsent: hasChannelConsent(channel, preferences),
     optedOut: lead.opt_out === true || preferences.opted_out === true,
     conversationStatus,
+    hasConfirmedAppointment,
+    messagesSentLast24h,
+    leadLifecycleStage: lead.stage,
     isDemoWorkspace,
   })
   if (!directPolicy.allowed) {
@@ -597,7 +621,6 @@ async function executeDirectMessage(env: DispatchEnv, action: Action, channel: '
     return
   }
 
-  const campaignId = action.payload.campaign_id
   if (typeof campaignId === 'string') {
     const scope = encodeURIComponent(action.workspace_id)
     const [campaign] = await db<Array<{ status: string; channel: string; direction: string; client_approved: boolean }>>(

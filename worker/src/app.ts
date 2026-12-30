@@ -1194,10 +1194,35 @@ app.post('/integrations/composio/connect', async (c) => {
     if (!parsed.success) {
       return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Select a valid integration toolkit to connect.' } }, 422)
     }
+    let validatedCallbackUrl: string | undefined
+    if (parsed.data.callbackUrl) {
+      const allowedOrigins = (env.APP_ORIGIN || 'http://localhost:5173')
+        .split(',')
+        .map((o) => o.trim().replace(/\/$/, ''))
+        .filter(Boolean)
+      let parsedCallback: URL
+      try {
+        parsedCallback = new URL(parsed.data.callbackUrl)
+      } catch {
+        return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid callback URL.' } }, 422)
+      }
+      if (
+        (parsedCallback.protocol !== 'https:' && parsedCallback.protocol !== 'http:') ||
+        !allowedOrigins.includes(parsedCallback.origin)
+      ) {
+        return c.json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'Callback URL must match an approved application origin.',
+          },
+        }, 422)
+      }
+      validatedCallbackUrl = parsedCallback.toString()
+    }
     const result = await initiateComposioConnection(env, {
       workspaceId: actor.workspaceId,
       toolkitSlug: parsed.data.toolkitSlug,
-      callbackUrl: parsed.data.callbackUrl,
+      callbackUrl: validatedCallbackUrl,
     })
     return c.json({ data: result }, 201)
   } catch (error) { return errorResponse(c, error) }
@@ -6200,6 +6225,50 @@ app.get('/workspace/entitlements', async (c) => {
   } catch (error) { return errorResponse(c, error) }
 })
 
+function createEmptyBusinessDna(businessName: string): BusinessDnaInput {
+  return {
+    business_profile: {
+      business_name: businessName,
+      industry: '',
+      location: '',
+      business_hours: '',
+      timezone: 'UTC',
+      brand_tone: 'Professional & Helpful',
+      conversion_objective: '',
+    },
+    services_and_products: {
+      offerings: [],
+      minimum_budget: 0,
+      currency: 'USD',
+      pricing_notes: '',
+    },
+    website_extraction: {
+      website_url: '',
+      extracted_summary: '',
+      extraction_status: 'not_started',
+    },
+    documents: [],
+    target_customer: {
+      ideal_customer_profile: '',
+      target_locations: [],
+      disqualified_profiles: '',
+    },
+    business_rules_and_restrictions: {
+      qualification_rules: [],
+      ai_restrictions: [],
+      handover_triggers: [],
+    },
+    required_integrations: {
+      whatsapp: false,
+      meta_ads: false,
+      calendar_provider: '',
+      booking_url: '',
+      crm_provider: '',
+    },
+    client_approved: false,
+  }
+}
+
 // Business DNA Endpoints
 app.get('/business-dna', async (c) => {
   try {
@@ -6211,18 +6280,24 @@ app.get('/business-dna', async (c) => {
         const row = rows[0]
         return c.json({ data: { ...row, dna: row.dna_payload ?? row.dna } })
       }
+      return c.json({
+        data: {
+          workspace_id: actor.workspaceId,
+          status: 'draft' as const,
+          dna: createEmptyBusinessDna('New Client Business'),
+          conflicts: [],
+          completeness_score: 0,
+          updated_at: new Date().toISOString(),
+        },
+      })
     }
     const ws = memoryWorkspaces.find(w => w.id === actor.workspaceId)
     const record = memoryBusinessDna[actor.workspaceId] ?? {
       workspace_id: actor.workspaceId,
       status: 'draft' as const,
-      dna: {
-        ...initialDnaInput,
-        business_profile: { ...initialDnaInput.business_profile, business_name: ws?.name ?? 'New Client Business' },
-        client_approved: false,
-      },
+      dna: createEmptyBusinessDna(ws?.name ?? 'New Client Business'),
       conflicts: [],
-      completeness_score: 50,
+      completeness_score: 0,
       updated_at: new Date().toISOString(),
     }
     return c.json({ data: record })
@@ -6237,14 +6312,56 @@ app.put('/business-dna', async (c) => {
     const analysis = analyzeBusinessDna(parsed.data)
     const env = localEnv(c.env)
     let existing = memoryBusinessDna[actor.workspaceId]
+    let lockedRulesBaseline: BusinessDnaInput['business_rules_and_restrictions'] | undefined =
+      memoryBusinessDnaVersions[actor.workspaceId]?.[0]?.dna_payload?.business_rules_and_restrictions ??
+      existing?.dna?.business_rules_and_restrictions
     if (configured(env)) {
-      const prevRows = await supabaseRequest<Array<{ status?: string; approved_version?: number; client_approved_at?: string | null; admin_approved_at?: string | null; admin_review_notes?: string }>>(
+      const prevRows = await supabaseRequest<Array<{ status?: string; approved_version?: number; dna_payload?: BusinessDnaInput; client_approved_at?: string | null; admin_approved_at?: string | null; admin_review_notes?: string }>>(
         env,
         actor.accessToken,
-        `/rest/v1/business_dna_profiles?select=status,approved_version,client_approved_at,admin_approved_at,admin_review_notes&workspace_id=eq.${actor.workspaceId}&limit=1`
-      ).catch(() => [])
+        `/rest/v1/business_dna_profiles?select=status,approved_version,dna_payload,client_approved_at,admin_approved_at,admin_review_notes&workspace_id=eq.${actor.workspaceId}&limit=1`
+      )
       if (prevRows[0]) {
-        existing = { ...(existing ?? {}), ...prevRows[0] } as BusinessDnaRecord
+        existing = { ...(existing ?? {}), ...prevRows[0], dna: prevRows[0].dna_payload ?? existing?.dna } as BusinessDnaRecord
+        if ((prevRows[0].approved_version ?? 0) > 0) {
+          const verRows = await supabaseRequest<Array<{ dna_payload?: BusinessDnaInput }>>(
+            env,
+            actor.accessToken,
+            `/rest/v1/business_dna_versions?select=dna_payload&workspace_id=eq.${actor.workspaceId}&version=eq.${prevRows[0].approved_version}&limit=1`
+          )
+          if (!verRows[0]?.dna_payload?.business_rules_and_restrictions) {
+            return c.json({
+              error: {
+                code: 'APPROVED_SNAPSHOT_MISSING',
+                message: 'Approved Business DNA version snapshot could not be loaded. Changes are paused until support restores it.',
+              },
+            }, 503)
+          }
+          lockedRulesBaseline = verRows[0].dna_payload.business_rules_and_restrictions
+        } else {
+          lockedRulesBaseline = prevRows[0].dna_payload?.business_rules_and_restrictions
+        }
+      }
+    }
+    const hasApprovedVersion = (existing?.approved_version ?? 0) > 0 || existing?.status === 'approved'
+    if (
+      hasApprovedVersion &&
+      existing?.status !== 'changes_requested' &&
+      !actor.isPlatformAdmin &&
+      lockedRulesBaseline
+    ) {
+      const nextRules = parsed.data.business_rules_and_restrictions
+      const rulesChanged =
+        JSON.stringify(lockedRulesBaseline.qualification_rules ?? []) !== JSON.stringify(nextRules.qualification_rules ?? []) ||
+        JSON.stringify(lockedRulesBaseline.ai_restrictions ?? []) !== JSON.stringify(nextRules.ai_restrictions ?? []) ||
+        JSON.stringify(lockedRulesBaseline.handover_triggers ?? []) !== JSON.stringify(nextRules.handover_triggers ?? [])
+      if (rulesChanged) {
+        return c.json({
+          error: {
+            code: 'APPROVED_RULES_LOCKED',
+            message: 'Approved business rules, AI restrictions, and handover triggers are locked. Submit a change request for Buildicy team review.',
+          },
+        }, 409)
       }
     }
     const nextStatus = parsed.data.client_approved ? 'submitted_for_review' : 'draft'
@@ -6330,37 +6447,40 @@ app.post('/business-dna/scrape-and-fill', async (c) => {
 
     const scraped = await scrapeWebsiteContent(url, env)
     const existingRecord = memoryBusinessDna[actor.workspaceId]
+    const emptyBase = createEmptyBusinessDna(
+      body.current_dna?.business_profile?.business_name || existingRecord?.dna.business_profile.business_name || 'New Client Business'
+    )
     const baseDna: BusinessDnaInput = {
-      ...initialDnaInput,
+      ...emptyBase,
       ...(existingRecord?.dna ?? {}),
       ...(body.current_dna ?? {}),
       business_profile: {
-        ...initialDnaInput.business_profile,
+        ...emptyBase.business_profile,
         ...(existingRecord?.dna.business_profile ?? {}),
         ...(body.current_dna?.business_profile ?? {}),
       },
       services_and_products: {
-        ...initialDnaInput.services_and_products,
+        ...emptyBase.services_and_products,
         ...(existingRecord?.dna.services_and_products ?? {}),
         ...(body.current_dna?.services_and_products ?? {}),
       },
       website_extraction: {
-        ...initialDnaInput.website_extraction,
+        ...emptyBase.website_extraction,
         ...(existingRecord?.dna.website_extraction ?? {}),
         ...(body.current_dna?.website_extraction ?? {}),
       },
       target_customer: {
-        ...initialDnaInput.target_customer,
+        ...emptyBase.target_customer,
         ...(existingRecord?.dna.target_customer ?? {}),
         ...(body.current_dna?.target_customer ?? {}),
       },
       business_rules_and_restrictions: {
-        ...initialDnaInput.business_rules_and_restrictions,
+        ...emptyBase.business_rules_and_restrictions,
         ...(existingRecord?.dna.business_rules_and_restrictions ?? {}),
         ...(body.current_dna?.business_rules_and_restrictions ?? {}),
       },
       required_integrations: {
-        ...initialDnaInput.required_integrations,
+        ...emptyBase.required_integrations,
         ...(existingRecord?.dna.required_integrations ?? {}),
         ...(body.current_dna?.required_integrations ?? {}),
       },

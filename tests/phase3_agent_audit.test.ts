@@ -463,9 +463,13 @@ test('Phase 3 Audit — Unqualified Lead with Booking Intent & Pending DNA Snaps
   assert.equal(unqualBooking.nextStep, 'human_handover')
 
   // Phase 3.1 fixed behavior: pending DNA edit continues using last approved v1 snapshot
-  const submitRes = await app.request('/api/v1/business-dna', {
+  const submitRes = await app.request('/api/v1/business-dna?workspace_id=00000000-0000-4000-8000-000000000001', {
     method: 'PUT',
-    headers: clientHeaders,
+    headers: {
+      Authorization: 'Bearer buildicy-session-admin-token',
+      'Content-Type': 'application/json',
+      'X-Workspace-Id': '00000000-0000-4000-8000-000000000001',
+    },
     body: JSON.stringify({ ...realEstateDna, client_approved: false }),
   }, demoEnv)
   assert.equal(submitRes.status, 200)

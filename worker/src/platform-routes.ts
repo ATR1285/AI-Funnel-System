@@ -690,20 +690,55 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
         }
       }
 
+      // Authoritative live-mode safety gate lookups so callers cannot bypass
+      // confirmed-appointment, frequency-cap, or quiet-hours protections.
+      let resolvedHasConfirmedAppointment = Boolean(body.hasConfirmedAppointment)
+      let resolvedMessagesSentLast24h = body.messagesSentLast24h
+      if (configured(env) && resolvedLeadRecord && body.leadId) {
+        const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+        const [activeApts, recentNotifs] = await Promise.all([
+          supabaseRequest<Array<{ id: string }>>(
+            env,
+            actor.accessToken,
+            `/rest/v1/appointments?select=id&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&lead_id=eq.${encodeURIComponent(body.leadId)}&status=in.(confirmed,scheduled,rescheduled,CONFIRMED,SCHEDULED,RESCHEDULED)&limit=1`
+          ),
+          supabaseRequest<Array<{ id: string }>>(
+            env,
+            actor.accessToken,
+            `/rest/v1/notifications?select=id&workspace_id=eq.${encodeURIComponent(actor.workspaceId)}&lead_id=eq.${encodeURIComponent(body.leadId)}&created_at=gte.${encodeURIComponent(sinceIso)}&limit=50`
+          ),
+        ])
+        resolvedHasConfirmedAppointment = activeApts.length > 0
+        resolvedMessagesSentLast24h = recentNotifs.length
+      }
+
+      const storedBudgetNumeric =
+        typeof resolvedLeadRecord?.budget_numeric === 'number' && resolvedLeadRecord.budget_numeric > 0
+          ? resolvedLeadRecord.budget_numeric
+          : typeof prefs.budget_numeric === 'number' && prefs.budget_numeric > 0
+            ? prefs.budget_numeric
+            : undefined
+      const storedTimelineDays =
+        typeof resolvedLeadRecord?.timeline_days === 'number' && resolvedLeadRecord.timeline_days > 0
+          ? resolvedLeadRecord.timeline_days
+          : typeof prefs.timeline_days === 'number' && prefs.timeline_days > 0
+            ? prefs.timeline_days
+            : undefined
+
       const result = await runLeadPipelineGraph(ctx, {
         leadId: body.leadId,
         conversationId: trackedConversationId ?? body.conversationId,
-        leadName: body.leadName || String(resolvedLeadRecord?.name ?? 'Prospect'),
-        email: body.email ?? (typeof resolvedLeadRecord?.email === 'string' ? resolvedLeadRecord.email : typeof resolvedLeadRecord?.email_normalized === 'string' ? resolvedLeadRecord.email_normalized : undefined),
-        phone: body.phone ?? (typeof resolvedLeadRecord?.phone === 'string' ? resolvedLeadRecord.phone : typeof resolvedLeadRecord?.phone_normalized === 'string' ? resolvedLeadRecord.phone_normalized : undefined),
-        serviceInquiry: body.serviceInquiry ?? String(resolvedLeadRecord?.service ?? prefs.service ?? resolvedLeadRecord?.company ?? ''),
-        budgetText: body.budgetText ?? (typeof resolvedLeadRecord?.budget === 'string' ? resolvedLeadRecord.budget : typeof prefs.budget === 'string' ? prefs.budget : undefined),
-        budgetNumeric: body.budgetNumeric ?? (typeof resolvedLeadRecord?.budget_numeric === 'number' && resolvedLeadRecord.budget_numeric > 0 ? resolvedLeadRecord.budget_numeric : typeof prefs.budget_numeric === 'number' ? prefs.budget_numeric : undefined),
-        minimumBudget: body.minimumBudget,
-        location: body.location ?? (typeof resolvedLeadRecord?.location === 'string' ? resolvedLeadRecord.location : typeof prefs.location === 'string' ? prefs.location : undefined),
-        timelineText: body.timelineText ?? (typeof resolvedLeadRecord?.timeline === 'string' ? resolvedLeadRecord.timeline : typeof prefs.timeline === 'string' ? prefs.timeline : undefined),
-        timelineDays: body.timelineDays ?? (typeof resolvedLeadRecord?.timeline_days === 'number' && resolvedLeadRecord.timeline_days > 0 ? resolvedLeadRecord.timeline_days : typeof prefs.timeline_days === 'number' ? prefs.timeline_days : undefined),
-        financingStatus: body.financingStatus ?? (typeof resolvedLeadRecord?.financing_status === 'string' ? resolvedLeadRecord.financing_status : typeof prefs.financing_status === 'string' ? prefs.financing_status : undefined),
+        leadName: String(resolvedLeadRecord?.name || body.leadName || 'Prospect'),
+        email: (typeof resolvedLeadRecord?.email === 'string' && resolvedLeadRecord.email) ? resolvedLeadRecord.email : (typeof resolvedLeadRecord?.email_normalized === 'string' && resolvedLeadRecord.email_normalized) ? resolvedLeadRecord.email_normalized : body.email,
+        phone: (typeof resolvedLeadRecord?.phone === 'string' && resolvedLeadRecord.phone) ? resolvedLeadRecord.phone : (typeof resolvedLeadRecord?.phone_normalized === 'string' && resolvedLeadRecord.phone_normalized) ? resolvedLeadRecord.phone_normalized : body.phone,
+        serviceInquiry: String(resolvedLeadRecord?.service || prefs.service || body.serviceInquiry || resolvedLeadRecord?.company || ''),
+        budgetText: (typeof resolvedLeadRecord?.budget === 'string' && resolvedLeadRecord.budget) ? resolvedLeadRecord.budget : (typeof prefs.budget === 'string' && prefs.budget) ? prefs.budget : body.budgetText,
+        budgetNumeric: storedBudgetNumeric ?? body.budgetNumeric,
+        minimumBudget: ctx.businessDna?.services_and_products.minimum_budget ?? body.minimumBudget,
+        location: (typeof resolvedLeadRecord?.location === 'string' && resolvedLeadRecord.location) ? resolvedLeadRecord.location : (typeof prefs.location === 'string' && prefs.location) ? prefs.location : body.location,
+        timelineText: (typeof resolvedLeadRecord?.timeline === 'string' && resolvedLeadRecord.timeline) ? resolvedLeadRecord.timeline : (typeof prefs.timeline === 'string' && prefs.timeline) ? prefs.timeline : body.timelineText,
+        timelineDays: storedTimelineDays ?? body.timelineDays,
+        financingStatus: (typeof resolvedLeadRecord?.financing_status === 'string' && resolvedLeadRecord.financing_status) ? resolvedLeadRecord.financing_status : (typeof prefs.financing_status === 'string' && prefs.financing_status) ? prefs.financing_status : body.financingStatus,
         answers: body.answers,
         latestMessage: body.latestMessage,
         conversationHistory: resolvedHistory,
@@ -717,17 +752,17 @@ export function createPlatformRoutes<TEnv extends SupabaseEnv>(deps: PlatformRou
         optedOut: resolvedOptedOut,
         suppressed: resolvedSuppressed,
         channelConsent: resolvedChannelConsent,
-        hasConfirmedAppointment: body.hasConfirmedAppointment,
-        leadLifecycleStage: body.leadLifecycleStage ?? (typeof resolvedLeadRecord?.stage === 'string' ? resolvedLeadRecord.stage : undefined),
+        hasConfirmedAppointment: resolvedHasConfirmedAppointment,
+        leadLifecycleStage: (typeof resolvedLeadRecord?.stage === 'string' && resolvedLeadRecord.stage) ? resolvedLeadRecord.stage : body.leadLifecycleStage,
         autoBookThreshold: body.autoBookThreshold,
-        messagesExchanged: body.messagesExchanged ?? resolvedHistory.length,
-        messagesSentLast24h: body.messagesSentLast24h,
-        maxMessagesPer24h: body.maxMessagesPer24h,
-        currentHourUtc: body.currentHourUtc,
-        quietHoursStartUtc: body.quietHoursStartUtc,
-        quietHoursEndUtc: body.quietHoursEndUtc,
-        ignoreQuietHours: body.ignoreQuietHours,
-        workspaceAutomationEnabled: body.workspaceAutomationEnabled,
+        messagesExchanged: configured(env) ? resolvedHistory.length : (body.messagesExchanged ?? resolvedHistory.length),
+        messagesSentLast24h: resolvedMessagesSentLast24h,
+        maxMessagesPer24h: configured(env) ? undefined : body.maxMessagesPer24h,
+        currentHourUtc: configured(env) ? new Date().getUTCHours() : body.currentHourUtc,
+        quietHoursStartUtc: configured(env) ? undefined : body.quietHoursStartUtc,
+        quietHoursEndUtc: configured(env) ? undefined : body.quietHoursEndUtc,
+        ignoreQuietHours: configured(env) ? false : body.ignoreQuietHours,
+        workspaceAutomationEnabled: configured(env) ? undefined : body.workspaceAutomationEnabled,
         attemptsSoFar: body.attemptsSoFar,
         hoursSinceLastActivity: body.hoursSinceLastActivity,
         rules: body.rules,

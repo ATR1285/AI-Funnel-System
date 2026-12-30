@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import * as appModule from '../worker/src/app.ts'
 import app from '../worker/src/app.ts'
 import { evaluateLeadWithBusinessDna } from '../packages/ai-core/src/dna-qualification.ts'
+import { defaultDemoRateLimitStore } from '../worker/src/rate-limit.ts'
 
 const demoEnv = { DEMO_MODE: 'true', APP_ORIGIN: 'http://localhost:5173' }
 const adminHeaders = { Authorization: 'Bearer buildicy-session-admin-token', 'Content-Type': 'application/json' }
@@ -448,6 +449,7 @@ async function runWithMockedSupabase(
         }, liveTestEnv),
     })
   } finally {
+    defaultDemoRateLimitStore.reset()
     globalThis.fetch = origFetch
     console.warn = origWarn
     console.error = origError

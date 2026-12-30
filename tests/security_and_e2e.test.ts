@@ -283,3 +283,41 @@ test('Environment precedence: request env > process.env > application defaults (
     else process.env.SUPABASE_ANON_KEY = prevSupaKey
   }
 })
+
+test('Security: Composio connect rejects off-origin callbackUrl (422) and accepts APP_ORIGIN', async () => {
+  const badRes = await app.request('/api/v1/integrations/composio/connect', {
+    method: 'POST',
+    headers: prestigeHeaders,
+    body: JSON.stringify({ toolkitSlug: 'googlecalendar', callbackUrl: 'https://evil.example.com/phish' }),
+  }, demoEnv)
+  assert.equal(badRes.status, 422)
+
+  const okRes = await app.request('/api/v1/integrations/composio/connect', {
+    method: 'POST',
+    headers: prestigeHeaders,
+    body: JSON.stringify({ toolkitSlug: 'googlecalendar', callbackUrl: 'http://localhost:5173/integrations' }),
+  }, demoEnv)
+  assert.equal(okRes.status, 201)
+})
+
+test('Security: rateLimitMiddleware falls back to bounded limiter instead of failing open when backend errors', async () => {
+  const { Hono } = await import('hono')
+  const { createRateLimitMiddleware, MemoryRateLimitStore } = await import('../worker/src/rate-limit.ts')
+  const fallbackStore = new MemoryRateLimitStore()
+  const testApp = new Hono()
+  testApp.use('*', createRateLimitMiddleware({
+    policy: { id: 'test_outage', maxRequests: 2, windowSeconds: 60 },
+    scope: 'ip',
+    getEnv: () => ({
+      SUPABASE_URL: 'https://unreachable.invalid',
+      SUPABASE_ANON_KEY: 'anon',
+      SUPABASE_SERVICE_ROLE_KEY: 'service',
+    }),
+    store: fallbackStore,
+  }))
+  testApp.get('/ping', (c) => c.json({ ok: true }))
+
+  assert.equal((await testApp.request('/ping')).status, 200)
+  assert.equal((await testApp.request('/ping')).status, 200)
+  assert.equal((await testApp.request('/ping')).status, 429)
+})

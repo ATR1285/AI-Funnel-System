@@ -250,7 +250,8 @@ for (const channel of ['email', 'whatsapp'] as const) {
           case '/rest/v1/leads':
             return Response.json([{ id: 'lead', name: 'Buyer', email_normalized: 'test@example.org', phone: '15555550100',
               opt_out: optedOut, consent: true, communication_preferences: preferences }])
-          case '/rest/v1/appointments': return Response.json([{ id: 'apt', status: 'confirmed' }])
+          case '/rest/v1/appointments':
+            return Response.json(actionType === 'appointment_reminder' ? [{ id: 'apt', status: 'confirmed' }] : [])
           case '/rest/v1/followup_steps':
             return Response.json([{ id: 'step', action_type: channel, position: 1, config: { subject: 'Test', body: 'Hello' } }])
           case '/rest/v1/followup_sequences': return Response.json([{ id: 'seq', status: 'active' }])
