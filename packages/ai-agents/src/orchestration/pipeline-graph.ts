@@ -1,14 +1,14 @@
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph/web'
 import { assertAgentPolicy } from '../policies/guardrails.ts'
 import { resolveAgentThinkingProfile } from '../policies/thinking.ts'
-import { runBusinessAnalysisAgent, type BusinessAnalysisInput, type BusinessAnalysisOutput } from '../agents/business-analysis.ts'
-import { runFunnelStrategyAgent, type FunnelStrategyInput, type FunnelStrategyOutput } from '../agents/funnel-strategy.ts'
-import { runLeadQualificationAgent, type LeadQualificationInput, type LeadQualificationOutput } from '../agents/lead-qualification.ts'
-import { runLeadScoringAgent, type LeadScoringOutput } from '../agents/lead-scoring.ts'
-import { runConversationAssistantAgent, type ConversationAssistantOutput } from '../agents/conversation-assistant.ts'
-import { runBookingAssistantAgent, type BookingAssistantOutput } from '../agents/booking-assistant.ts'
-import { runFollowUpStrategyAgent, type FollowUpStrategyOutput } from '../agents/follow-up-strategy.ts'
-import { runNoShowRecoveryAgent, type NoShowRecoveryInput, type NoShowRecoveryOutput } from '../agents/no-show-recovery.ts'
+import { runBusinessAnalysisAgent as rawrunBusinessAnalysisAgent, type BusinessAnalysisInput, type BusinessAnalysisOutput } from '../agents/business-analysis.ts'
+import { runFunnelStrategyAgent as rawrunFunnelStrategyAgent, type FunnelStrategyInput, type FunnelStrategyOutput } from '../agents/funnel-strategy.ts'
+import { runLeadQualificationAgent as rawrunLeadQualificationAgent, type LeadQualificationInput, type LeadQualificationOutput } from '../agents/lead-qualification.ts'
+import { runLeadScoringAgent as rawrunLeadScoringAgent, type LeadScoringOutput } from '../agents/lead-scoring.ts'
+import { runConversationAssistantAgent as rawrunConversationAssistantAgent, type ConversationAssistantOutput } from '../agents/conversation-assistant.ts'
+import { runBookingAssistantAgent as rawrunBookingAssistantAgent, type BookingAssistantOutput } from '../agents/booking-assistant.ts'
+import { runFollowUpStrategyAgent as rawrunFollowUpStrategyAgent, type FollowUpStrategyOutput } from '../agents/follow-up-strategy.ts'
+import { runNoShowRecoveryAgent as rawrunNoShowRecoveryAgent, type NoShowRecoveryInput, type NoShowRecoveryOutput } from '../agents/no-show-recovery.ts'
 import type { DnaLeadEvaluationResult, QualificationStatus, ScoreBreakdown } from '../../../ai-core/src/dna-qualification.ts'
 import {
   canProceedToBooking,
@@ -20,6 +20,16 @@ import {
   type PolicyDecision,
 } from '../../../automations/src/index.ts'
 import type { AgentContext, AgentName, AgentTraceStep } from '../types.ts'
+
+import { observed } from './observe.ts'
+const runBusinessAnalysisAgent = observed('business-analysis', rawrunBusinessAnalysisAgent)
+const runFunnelStrategyAgent = observed('funnel-strategy', rawrunFunnelStrategyAgent)
+const runLeadQualificationAgent = observed('lead-qualification', rawrunLeadQualificationAgent)
+const runLeadScoringAgent = observed('lead-scoring', rawrunLeadScoringAgent)
+const runConversationAssistantAgent = observed('conversation-assistant', rawrunConversationAssistantAgent)
+const runBookingAssistantAgent = observed('booking-assistant', rawrunBookingAssistantAgent)
+const runFollowUpStrategyAgent = observed('follow-up-strategy', rawrunFollowUpStrategyAgent)
+const runNoShowRecoveryAgent = observed('no-show-recovery', rawrunNoShowRecoveryAgent)
 
 export type PlatformBookingValidationStatus =
   | 'available'

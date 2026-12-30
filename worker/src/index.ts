@@ -23,7 +23,18 @@ if (DEMO_MODE !== 'true') {
 
 const port = Number(process.env.PORT ?? 8787)
 const { serve } = await import('@hono/node-server')
-const server = serve({ fetch: app.fetch, port }, (info) => console.log(`Buildicy API listening on http://localhost:${info.port}`))
+let handler: (request: Request) => Response | Promise<Response> = app.fetch
+if (process.env.OBS_PASSWORD && DEMO_MODE === 'true') {
+  try {
+    const { openStore } = await import('./observability/store.ts')
+    const { monitor } = await import('./observability/server.ts')
+    handler = monitor(await openStore(), process.env.OBS_PASSWORD, app.fetch)
+  } catch (error) {
+    console.warn('Local debugger unavailable. Use Node 24 and a writable temp directory.', (error as Error).name)
+  }
+}
+const server = serve({ fetch: handler, port,
+  ...(process.env.OBS_PASSWORD && DEMO_MODE === 'true' ? { hostname: 'localhost' } : {}) }, (info) => console.log(`Buildicy API listening on http://localhost:${info.port}`))
 const dispatchEnv = {
   ...process.env,
   SUPABASE_URL: process.env.SUPABASE_URL,

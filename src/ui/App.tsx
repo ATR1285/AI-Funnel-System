@@ -6,6 +6,7 @@ import { api, defaultApiClient } from '../lib/api-client'
 
 export { api }
 
+const DebuggerPage = lazy(() => import('./observability/Debugger'))
 const LoginPage = lazy(() => import('./login/LoginPage').then(m => ({ default: m.LoginPage })))
 const ClientPortal = lazy(() => import('./client/ClientPortal').then(m => ({ default: m.ClientPortal })))
 const BackOfficeView = lazy(() => import('./admin/BackOffice').then(m => ({ default: m.BackOffice })))
@@ -126,6 +127,8 @@ export default function App() {
     setIsLoggedIn(false)
     navigate('/')
   }
+
+  if (routePath === '/observability') return <Suspense fallback={<PageShellSkeleton />}><DebuggerPage /></Suspense>
 
   if (routePath === '/website') {
     return (

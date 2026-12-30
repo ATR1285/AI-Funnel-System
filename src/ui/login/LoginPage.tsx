@@ -1,3 +1,4 @@
+import { DebuggerEntry } from '../observability/Entry'
 import { useEffect, useState } from 'react'
 import {
   ShieldCheck, Command, ArrowRight, Building2, UserCheck,
@@ -184,6 +185,7 @@ export function LoginPage({
 
         {/* Right Column: High-End Sign-In Card */}
         <section className="login-card-column">
+          <DebuggerEntry />
           <div className="enterprise-login-card">
             <div className="card-header-block">
               <span className="auth-step-pill">UNIFIED LOGIN GATEWAY</span>

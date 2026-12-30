@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "concurrently -k -n web,api -c cyan,magenta \"npm:dev:web\" \"npm:dev:api\"",
     "dev:web": "vite --host 0.0.0.0",
-    "dev:api": "node --env-file=.env.development --import tsx --watch worker/src/index.ts",
+    "dev:api": "node --env-file=.env.development --env-file-if-exists=.env.observability --import tsx --watch worker/src/index.ts",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --pretty",
     "test:migrations": "node tests/migrations/replay.mjs",

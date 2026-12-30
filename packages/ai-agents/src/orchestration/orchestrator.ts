@@ -3,15 +3,25 @@ import type { ThinkingProfile } from '../../../ai-core/src/index.ts'
 import { AGENT_PROMPTS, AGENT_REGISTRY } from '../prompts/registry.ts'
 import { assertAgentPolicy } from '../policies/guardrails.ts'
 import { resolveAgentThinkingProfile } from '../policies/thinking.ts'
-import { runBusinessAnalysisAgent, type BusinessAnalysisInput, type BusinessAnalysisOutput } from '../agents/business-analysis.ts'
-import { runFunnelStrategyAgent, type FunnelStrategyInput, type FunnelStrategyOutput } from '../agents/funnel-strategy.ts'
-import { runLeadQualificationAgent, type LeadQualificationInput, type LeadQualificationOutput } from '../agents/lead-qualification.ts'
-import { runLeadScoringAgent, type LeadScoringInput, type LeadScoringOutput } from '../agents/lead-scoring.ts'
-import { runConversationAssistantAgent, type ConversationAssistantInput, type ConversationAssistantOutput } from '../agents/conversation-assistant.ts'
-import { runFollowUpStrategyAgent, type FollowUpStrategyInput, type FollowUpStrategyOutput } from '../agents/follow-up-strategy.ts'
-import { runBookingAssistantAgent, type BookingAssistantInput, type BookingAssistantOutput } from '../agents/booking-assistant.ts'
-import { runNoShowRecoveryAgent, type NoShowRecoveryInput, type NoShowRecoveryOutput } from '../agents/no-show-recovery.ts'
+import { runBusinessAnalysisAgent as rawrunBusinessAnalysisAgent, type BusinessAnalysisInput, type BusinessAnalysisOutput } from '../agents/business-analysis.ts'
+import { runFunnelStrategyAgent as rawrunFunnelStrategyAgent, type FunnelStrategyInput, type FunnelStrategyOutput } from '../agents/funnel-strategy.ts'
+import { runLeadQualificationAgent as rawrunLeadQualificationAgent, type LeadQualificationInput, type LeadQualificationOutput } from '../agents/lead-qualification.ts'
+import { runLeadScoringAgent as rawrunLeadScoringAgent, type LeadScoringInput, type LeadScoringOutput } from '../agents/lead-scoring.ts'
+import { runConversationAssistantAgent as rawrunConversationAssistantAgent, type ConversationAssistantInput, type ConversationAssistantOutput } from '../agents/conversation-assistant.ts'
+import { runFollowUpStrategyAgent as rawrunFollowUpStrategyAgent, type FollowUpStrategyInput, type FollowUpStrategyOutput } from '../agents/follow-up-strategy.ts'
+import { runBookingAssistantAgent as rawrunBookingAssistantAgent, type BookingAssistantInput, type BookingAssistantOutput } from '../agents/booking-assistant.ts'
+import { runNoShowRecoveryAgent as rawrunNoShowRecoveryAgent, type NoShowRecoveryInput, type NoShowRecoveryOutput } from '../agents/no-show-recovery.ts'
 import type { AgentContext, AgentExecutionRecord, AgentName, AgentRegistryEntry, AgentTraceStep } from '../types.ts'
+
+import { observed } from './observe.ts'
+const runBusinessAnalysisAgent = observed('business-analysis', rawrunBusinessAnalysisAgent)
+const runFunnelStrategyAgent = observed('funnel-strategy', rawrunFunnelStrategyAgent)
+const runLeadQualificationAgent = observed('lead-qualification', rawrunLeadQualificationAgent)
+const runLeadScoringAgent = observed('lead-scoring', rawrunLeadScoringAgent)
+const runConversationAssistantAgent = observed('conversation-assistant', rawrunConversationAssistantAgent)
+const runFollowUpStrategyAgent = observed('follow-up-strategy', rawrunFollowUpStrategyAgent)
+const runBookingAssistantAgent = observed('booking-assistant', rawrunBookingAssistantAgent)
+const runNoShowRecoveryAgent = observed('no-show-recovery', rawrunNoShowRecoveryAgent)
 
 export type AgentInputMap = {
   'business-analysis': BusinessAnalysisInput
